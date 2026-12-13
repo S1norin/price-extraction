@@ -63,16 +63,21 @@ def build_word_pattern(vocab: list[str]) -> re.Pattern:
     return re.compile("|".join(parts), re.IGNORECASE)
 
 
-def word_candidates(text: str, pattern: re.Pattern) -> list[str]:
-    """Verbatim word-number spans found in a message, deduplicated."""
+def _word_candidates_pos(text: str, pattern: re.Pattern) -> list[tuple[str, int, int]]:
+    """Word-number candidates as (span, start, end) triples, deduplicated."""
     seen: set[str] = set()
-    out: list[str] = []
+    out: list[tuple[str, int, int]] = []
     for m in pattern.finditer(text):
         span = m.group(0)
         if span not in seen:
             seen.add(span)
-            out.append(span)
+            out.append((span, m.start(), m.end()))
     return out
+
+
+def word_candidates(text: str, pattern: re.Pattern) -> list[str]:
+    """Verbatim word-number spans found in a message, deduplicated."""
+    return [c for c, _, _ in _word_candidates_pos(text, pattern)]
 
 
 # Unit tokens recognised to the right of a digit run. Widened from the
@@ -142,8 +147,8 @@ def build_scale_pattern() -> re.Pattern:
 _SCALE_PATTERN = build_scale_pattern()
 
 
-def boundary_candidates(text: str, tail_pattern: re.Pattern) -> list[str]:
-    """Verbatim digit-run + right-boundary unit/word spans.
+def _boundary_candidates_pos(text: str, tail_pattern: re.Pattern) -> list[tuple[str, int, int]]:
+    """Verbatim digit-run + right-boundary unit/word spans as triples.
 
     For each digit run, consume up to MAX_UNIT_TOKENS following tail tokens
     (units or mined word-numbers), allowing glued / space / nbsp separators,
@@ -151,13 +156,13 @@ def boundary_candidates(text: str, tail_pattern: re.Pattern) -> list[str]:
     token. Capturing the original substring (rather than rejoining with a
     space) preserves glued forms like '200т' and nbsp like '200\\xa0000\\xa0₽'.
     """
-    out: list[str] = []
+    out: list[tuple[str, int, int]] = []
     seen: set[str] = set()
 
-    def add(cand: str) -> None:
-        if cand and cand not in seen:
-            seen.add(cand)
-            out.append(cand)
+    def add(span: str, start: int, end: int) -> None:
+        if span and span not in seen:
+            seen.add(span)
+            out.append((span, start, end))
 
     for m in RUN.finditer(text):
         run_start = m.start()
@@ -169,18 +174,22 @@ def boundary_candidates(text: str, tail_pattern: re.Pattern) -> list[str]:
             if not tok:
                 break
             consumed += 1
-            span = text[run_start:tok.end()]
-            add(span)
+            add(text[run_start:tok.end()], run_start, tok.end())
             # annotators often drop a trailing dot ('1000 руб.' -> '1000 руб')
-            if span.endswith("."):
-                add(span[:-1])
+            if text[tok.end() - 1] == ".":
+                add(text[run_start:tok.end() - 1], run_start, tok.end() - 1)
             pos = tok.end()
     return out
 
 
-def composite_candidates(text: str, tail_pattern: re.Pattern) -> list[str]:
-    """Mixed-scale composites: '<number> <scale> <number>...' and
-    '<scale-word> <number>'.
+def boundary_candidates(text: str, tail_pattern: re.Pattern) -> list[str]:
+    """String-only API: verbatim spans from _boundary_candidates_pos."""
+    return [c for c, _, _ in _boundary_candidates_pos(text, tail_pattern)]
+
+
+def _composite_candidates_pos(text: str, tail_pattern: re.Pattern) -> list[tuple[str, int, int]]:
+    """Mixed-scale composites as (span, start, end) triples: '<number>
+    <scale> <number>...' and '<scale-word> <number>'.
 
     Realty sale/rent prices are often written across a scale: '2м 400' (2.4M),
     '1 млн 200', '4млн 900 т', 'миллион 100'. A digit run chains with following
@@ -188,13 +197,14 @@ def composite_candidates(text: str, tail_pattern: re.Pattern) -> list[str]:
     so adjacent unrelated numbers ('100 руб 200') are never merged. Trailing
     unit tokens are consumed via tail_pattern. Verbatim substring emitted.
     """
-    out: list[str] = []
+    out: list[tuple[str, int, int]] = []
     seen: set[str] = set()
 
-    def add(c: str) -> None:
+    def add(start: int, end: int) -> None:
+        c = text[start:end]
         if c and c not in seen:
             seen.add(c)
-            out.append(c)
+            out.append((c, start, end))
 
     # Forward: start at a digit run, chain scale tokens / digit runs / units.
     for m in RUN.finditer(text):
@@ -209,20 +219,20 @@ def composite_candidates(text: str, tail_pattern: re.Pattern) -> list[str]:
                 has_scale = True
                 pos = sm.end()
                 parts += 1
-                add(text[run_start:pos])
+                add(run_start, pos)
                 continue
             if has_scale:
                 dm = RUN.match(text, sep.end())
                 if dm and dm.end() > sep.end():
                     pos = dm.end()
                     parts += 1
-                    add(text[run_start:pos])
+                    add(run_start, pos)
                     continue
                 tm = tail_pattern.match(text, sep.end())
                 if tm:
                     pos = tm.end()
                     parts += 1
-                    add(text[run_start:pos])
+                    add(run_start, pos)
                     continue
             break
     # Reverse: scale word/abbrev immediately followed by a digit run.
@@ -230,8 +240,64 @@ def composite_candidates(text: str, tail_pattern: re.Pattern) -> list[str]:
         sep = _TAIL_SEP.match(text, sm.end())
         dm = RUN.match(text, sep.end())
         if dm and dm.end() > sep.end():
-            add(text[sm.start():dm.end()])
+            add(sm.start(), dm.end())
     return out
+
+
+def composite_candidates(text: str, tail_pattern: re.Pattern) -> list[str]:
+    """String-only API: verbatim spans from _composite_candidates_pos."""
+    return [c for c, _, _ in _composite_candidates_pos(text, tail_pattern)]
+
+
+def _digit_candidates_pos(text: str) -> list[tuple[str, int, int]]:
+    """Digit-run candidates as (span, start, end) triples.
+
+    Same grammar and output order as digit_candidates; offsets point at the
+    verbatim substring text[start:end]. For adjacent-pair joins the span text
+    is the single-space join (as in the string API) while the offsets cover
+    the verbatim run region.
+    """
+    out: list[tuple[str, int, int]] = []
+    for m in RUN.finditer(text):
+        run = m.group(0)
+        stripped = run.strip()
+        if not stripped:
+            continue
+        start = m.start() + (len(run) - len(run.lstrip()))
+        end = start + len(stripped)
+        out.append((stripped, start, end))
+        # token positions inside the run: scan left to right
+        toks: list[tuple[str, int]] = []
+        off = start
+        for part in stripped.split():
+            s = text.find(part, off)
+            toks.append((part, s))
+            off = s + len(part)
+        if len(toks) > 1:
+            subs: list[tuple[str, int, int]] = []
+
+            def push(c: str, s: int, e: int) -> None:
+                if len(subs) < MAX_SUBSEQUENCES and c not in {x[0] for x in subs}:
+                    subs.append((c, s, e))
+
+            for t, ts in toks:  # single tokens, comma-stripped variant first
+                st = t.rstrip(",")  # list comma: '450, 500' -> '450'
+                if st:
+                    push(st, ts, ts + len(st))
+                push(t, ts, ts + len(t))
+            for i in range(len(toks) - 1):  # then adjacent pairs
+                (t1, s1), (t2, s2) = toks[i], toks[i + 1]
+                push(t1 + " " + t2, s1, s2 + len(t2))
+            for s in subs:
+                if s[0] != stripped:
+                    out.append(s)
+    seen: set[str] = set()
+    res: list[tuple[str, int, int]] = []
+    for c in out:
+        if c[0] not in seen:
+            seen.add(c[0])
+            res.append(c)
+    return res
 
 
 def digit_candidates(text: str) -> list[str]:
@@ -241,35 +307,7 @@ def digit_candidates(text: str) -> list[str]:
     run); "2 700" yields the whole run and its parts; "12,5" and
     "1.430.000" stay single spans with separators preserved.
     """
-    out: list[str] = []
-    for m in RUN.finditer(text):
-        run = m.group(0).strip()
-        if not run:
-            continue
-        out.append(run)
-        tokens = [t for t in SEP.split(run) if t]
-        if len(tokens) > 1:
-            subs: list[str] = []
-
-            def push(c: str) -> None:
-                if len(subs) < MAX_SUBSEQUENCES and c not in subs:
-                    subs.append(c)
-
-            for t in tokens:  # single tokens, comma-stripped variant first
-                stripped = t.rstrip(",")  # list comma: '450, 500' -> '450'
-                if stripped:
-                    push(stripped)
-                push(t)
-            for i in range(len(tokens) - 1):  # then adjacent pairs
-                push(tokens[i] + " " + tokens[i + 1])
-            out.extend(s for s in subs if s != run)
-    seen: set[str] = set()
-    res: list[str] = []
-    for c in out:
-        if c not in seen:
-            seen.add(c)
-            res.append(c)
-    return res
+    return [c for c, _, _ in _digit_candidates_pos(text)]
 
 
 def load_split(split: str) -> pd.DataFrame:
@@ -284,32 +322,63 @@ def dialog_candidates(
 ) -> list[str]:
     """All candidates for a dialog, from BUYER messages only (side is False).
 
-    Union of the three grammar families, deduplicated, order preserved.
+    Union of the grammar families, deduplicated, order preserved.
     Seller-side messages are excluded by design (design.md decision 3).
     """
+    return [c[0] for c in dialog_candidates_pos(msgs, word_pattern, tail_pattern)]
+
+
+def dialog_candidates_pos(
+    msgs: list[dict], word_pattern: re.Pattern, tail_pattern: re.Pattern
+) -> list[tuple[str, int, int, int]]:
+    """Position-aware candidates: (span, msg_index, span_start, span_end)
+    over buyer messages, deduplicated by span text, order preserved.
+
+    Additive export for the classifier stage (classifier-classic-stack
+    design decision 1): the message index locates context windows and
+    dialog position; the offsets locate the span inside the message.
+    """
     seen: set[str] = set()
-    out: list[str] = []
-    for m in msgs:
+    out: list[tuple[str, int, int, int]] = []
+    for mi, m in enumerate(msgs):
         if m.get("side") is not False:  # buyer only; skip seller/other
             continue
         text = m.get("text", "") or ""
-        for c in digit_candidates(text):
-            if c not in seen:
-                seen.add(c)
-                out.append(c)
-        for c in word_candidates(text, word_pattern):
-            if c not in seen:
-                seen.add(c)
-                out.append(c)
-        for c in boundary_candidates(text, tail_pattern):
-            if c not in seen:
-                seen.add(c)
-                out.append(c)
-        for c in composite_candidates(text, tail_pattern):
-            if c not in seen:
-                seen.add(c)
-                out.append(c)
+        found: list[tuple[str, int, int]] = []
+        for fam in (_digit_candidates_pos(text),
+                    _word_candidates_pos(text, word_pattern),
+                    _boundary_candidates_pos(text, tail_pattern),
+                    _composite_candidates_pos(text, tail_pattern)):
+            found.extend(fam)
+        for span, s, e in found:
+            if span not in seen:
+                seen.add(span)
+                out.append((span, mi, s, e))
     return out
+
+
+def position_records(
+    df: pd.DataFrame,
+    word_pattern: re.Pattern,
+    tail_pattern: re.Pattern,
+    split: str,
+) -> list[dict]:
+    """Flat candidate records (chat_id, vertical, split, msg_index, span,
+    span_start, span_end) for one split, buyer messages only.
+    """
+    recs: list[dict] = []
+    for row in df.itertuples():
+        for span, mi, s, e in dialog_candidates_pos(row.msgs, word_pattern, tail_pattern):
+            recs.append({
+                "chat_id": row.chat_id,
+                "vertical": row.vertical,
+                "split": split,
+                "msg_index": mi,
+                "span": span,
+                "span_start": s,
+                "span_end": e,
+            })
+    return recs
 
 
 EXCERPT_LEN = 300

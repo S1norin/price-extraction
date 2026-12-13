@@ -2,7 +2,7 @@
 
 ## Context
 
-See proposal.md for motivation. Current state: `candidate_recall.py` at repo root produces verbatim price-span candidates from buyer messages with measured exact-match recall of 0.9720 on train and 0.9636 on val, and `misses.csv` records the 236 non-recalled dialogs as an error taxonomy. The classifier stage is the next increment of the candidate → scorer → threshold architecture.
+See proposal.md for motivation. Current state: `candidate_recall.py` at repo root produces verbatim price-span candidates from buyer messages with measured exact-match recall of 0.9810 on train and 0.9763 on val, and `misses.csv` records the 159 non-recalled dialogs as an error taxonomy. The classifier stage is the next increment of the candidate → scorer → threshold architecture.
 
 Data facts from EDA that constrain the design:
 
@@ -60,11 +60,11 @@ Grouping by `chat_id` prevents candidates from the same dialog leaking across fo
 Features are assembled per candidate into a rectangular record (dense numeric columns plus small categorical columns). A future BERT scorer trained on Colab will contribute one extra score column per candidate, stacked into the same GBM, exactly as the public record's stacking step did conceptually. No restructuring is expected when that increment lands.
 
 **6. Expected-error handling.**
-The 19 seller-only/placeholder train targets and the 236-dialog miss list bound the achievable score: the classifier cannot emit a span that recall never produced. Services is expected to remain the weakest vertical with hand features alone; that is the documented justification for the later BERT increment rather than a failure of this one.
+The seller-only/placeholder train targets and the non-recalled-dialog miss list bound the achievable score: the classifier cannot emit a span that recall never produced. Services is expected to remain the weakest vertical with hand features alone; that is the documented justification for the later BERT increment rather than a failure of this one.
 
 ## Risks / Trade-offs
 
-- [Recall ceiling (0.97) caps the classifier → val macro-F1 cannot approach 1.0] → Accepted; the ceiling is measured and reported, and the residual was classified as label noise and irreducible seller-only targets, not grammar bugs.
+- [Recall ceiling (0.98) caps the classifier → val macro-F1 cannot approach 1.0] → Accepted; the ceiling is measured and reported, and the residual was classified as label noise and irreducible seller-only targets, not grammar bugs.
 - [HistGB may trail LightGBM slightly] → Accepted; the gap is expected to be small relative to the feature contribution, and the alternative (installing LightGBM) is prohibited.
 - [Threshold tuned on OOF may overfit train] → Mitigated by evaluating val exactly once, reporting the chosen threshold, and comparing against the fixed baseline numbers.
 - [Services has few labeled prices (train price rate 0.129), so the scorer is data-starved there] → Accepted for this increment; the vertical-prior and trap-frame features are designed to carry it, and BERT is the planned rescue.

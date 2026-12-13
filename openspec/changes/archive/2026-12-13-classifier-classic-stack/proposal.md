@@ -2,7 +2,7 @@
 
 ## Why
 
-Candidate generation is complete and its recall is measured (train 0.972, val 0.964); that recall is the ceiling of the candidate → classifier → threshold architecture. What is missing is the discrimination step: which generated candidates are the buyer's acceptable price, and which dialogs contain no acceptable price at all. EDA showed why a rules-based pick cannot do this: 41.7% of NONE dialogs contain buyer digits, and the regex "max normalized price" baseline collapses to macro-F1 0.383 overall and 0.085 on Services, where quantity traps and third-party price retellings dominate. A trained per-candidate scorer is the piece between candidate recall and the final answer.
+Candidate generation is complete and its recall is measured (train 0.981, val 0.976); that recall is the ceiling of the candidate → classifier → threshold architecture. What is missing is the discrimination step: which generated candidates are the buyer's acceptable price, and which dialogs contain no acceptable price at all. EDA showed why a rules-based pick cannot do this: 41.7% of NONE dialogs contain buyer digits, and the regex "max normalized price" baseline collapses to macro-F1 0.383 overall and 0.085 on Services, where quantity traps and third-party price retellings dominate. A trained per-candidate scorer is the piece between candidate recall and the final answer.
 
 ## What Changes
 
