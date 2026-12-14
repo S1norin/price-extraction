@@ -12,7 +12,17 @@ and reconciles same-value surface variants at answer selection; see
 openspec/changes/classifier-deal-closure/. The
 classifier-cross-candidate-features change appends two label-free columns,
 the buyer's last numeric turn and the verbatim span length; see
-openspec/changes/classifier-cross-candidate-features/.
+openspec/changes/classifier-cross-candidate-features/. The
+classifier-official-metric change makes the task's own metric the objective
+and the headline; see openspec/changes/classifier-official-metric/.
+
+Metric contract: the official Stepik metric is F1 = 2*C/(P+T) per vertical
+(P = dialogs answered with a price, T = dialogs whose gold target is a price,
+C = exact string matches), and its equal-weight macro over the four verticals
+is the headline. It is the only objective of the threshold search and it is
+what MLflow logs under the plain metric names. The per-label F1 average is a
+diagnostic only: it is printed and logged under explicit `*_label_*` names,
+and it never selects the threshold. The two are never mixed in one comparison.
 
 Constraints honored (design.md): scikit-learn only, CPU only, every mined
 statistic comes from train targets only, validation is evaluated exactly
@@ -590,27 +600,54 @@ def _eval_rows(dialog_scores: dict, gold: dict, verticals: dict, thr: float,
 
 def _oof_per_vertical(dialog_scores: dict, gold: dict, verticals: dict, thr: float,
                       style_pref: dict = None) -> tuple:
-    """OOF macro-F1 plus per-vertical F1s (the same string-match F1 as val)."""
+    """Both metric families on the same answers at `thr`.
+
+    Returns (rows, f1s, macro, counts, label_f1s, label_macro). The OOF train
+    report and the val report both go through here, so the official numbers
+    and the diagnostic label averages are produced from one answer dict and
+    cannot be swapped or drift apart."""
     rows = _eval_rows(dialog_scores, gold, verticals, thr, style_pref)
-    f1s, macro = macro_f1_by_vertical(rows)
-    return f1s, macro
+    f1s, macro, counts = macro_f1_by_vertical(rows)
+    label_f1s, label_macro = label_macro_f1_by_vertical(rows)
+    return rows, f1s, macro, counts, label_f1s, label_macro
 
 
 def _run_log_text(thr: float, oof_f1s: dict, oof_macro: float,
+                  oof_counts: dict = None, oof_label_macro: float = None,
                   val_f1s: dict = None, val_macro: float = None,
+                  val_counts: dict = None, val_label_macro: float = None,
                   train_counts: tuple = None) -> str:
-    """Artifact text for the mlflow run: the same numbers the prints carry."""
-    lines = [f"global NONE threshold: {thr:.6f}",
-             f"OOF train macro-F1: {oof_macro:.4f}"]
+    """Artifact text for the mlflow run: the same numbers the prints carry.
+
+    The official Stepik number comes first on every line it appears in; the
+    label-average diagnostic is always on its own explicitly named line."""
+    lines = ["metric: official Stepik F1 = 2*C/(P+T), macro over "
+             + ", ".join(VERTICALS),
+             f"global NONE threshold: {thr:.6f}",
+             f"OOF train macro-F1 (official): {oof_macro:.4f}"]
     if train_counts:
         lines.append(f"train candidates/positives/dialogs: {train_counts[0]}/"
                      f"{train_counts[1]}/{train_counts[2]}")
-    lines.append("OOF train per-vertical F1: " + " ".join(
+    lines.append("OOF train per-vertical F1 (official): " + " ".join(
         f"{v}={oof_f1s[v]:.4f}" for v in VERTICALS))
+    if oof_counts:
+        lines.append("OOF train P/T/C (official): " + " ".join(
+            f"{v}={oof_counts[v]['P']}/{oof_counts[v]['T']}/{oof_counts[v]['C']}"
+            for v in VERTICALS))
+    if oof_label_macro is not None:
+        lines.append(f"OOF train label-average macro-F1 (diagnostic): "
+                     f"{oof_label_macro:.4f}")
     if val_f1s is not None and val_macro is not None:
-        lines.append(f"val macro-F1: {val_macro:.4f} (evaluated once, frozen threshold)")
-        lines.append("val per-vertical F1: " + " ".join(
+        lines.append(f"val macro-F1 (official): {val_macro:.4f} "
+                     f"(evaluated once, frozen threshold)")
+        lines.append("val per-vertical F1 (official): " + " ".join(
             f"{v}={val_f1s[v]:.4f}" for v in VERTICALS))
+        if val_counts:
+            lines.append("val P/T/C (official): " + " ".join(
+                f"{v}={val_counts[v]['P']}/{val_counts[v]['T']}/{val_counts[v]['C']}"
+                for v in VERTICALS))
+    if val_label_macro is not None:
+        lines.append(f"val label-average macro-F1 (diagnostic): {val_label_macro:.4f}")
     return "\n".join(lines)
 
 
@@ -962,11 +999,44 @@ def group_runs(chats: list, scores: list, spans: list) -> dict:
 # ------------------------------------------------------------ metric & loop
 
 def macro_f1_by_vertical(rows: list) -> tuple:
-    """Per-vertical F1 (exact string match, NONE as a class) + macro mean.
+    """Official Stepik metric: per-vertical F1 = 2*C/(P+T) + macro mean.
+
+    rows: (vertical, gold, pred). P counts dialogs answered with a price, T
+    counts dialogs whose gold target is a price, and C counts dialogs where
+    the answer and the gold target are the same price string. A NONE-NONE
+    pair changes no counter; a priced gold answered with a different price
+    string adds to P and T only; a NONE gold answered with a price adds to P
+    only. Returns (per-vertical F1, macro, P/T/C table). A vertical with no
+    priced dialogs on either side has an empty denominator and contributes 0.
+    """
+    counts = {v: [0, 0, 0] for v in VERTICALS}      # [P, T, C]
+    for v, g, p in rows:
+        c = counts[v]
+        if p != NONE:
+            c[0] += 1
+        if g != NONE:
+            c[1] += 1
+        if g == p and g != NONE:
+            c[2] += 1
+    f1s, table = {}, {}
+    for v in VERTICALS:
+        p_c, t_c, c_c = counts[v]
+        denom = p_c + t_c
+        f1s[v] = 2.0 * c_c / denom if denom else 0.0
+        table[v] = {"P": p_c, "T": t_c, "C": c_c}
+    macro = float(np.mean([f1s[v] for v in VERTICALS]))
+    return f1s, macro, table
+
+
+def label_macro_f1_by_vertical(rows: list) -> tuple:
+    """Per-label F1 average + macro mean. Diagnostic only, never the objective.
 
     rows: (vertical, gold, pred). Label set per vertical = {NONE} plus the
     gold targets seen there; a prediction outside the set counts as a miss
-    for its gold dialog and raises no false positive.
+    for its gold dialog and raises no false positive. This is the number the
+    historical 0.045506 threshold was tuned on: it dilutes a false price on a
+    NONE dialog into one label among thousands, which is why the official
+    metric above replaced it as the threshold objective.
     """
     f1s = {}
     for v in VERTICALS:
@@ -1031,9 +1101,10 @@ def pick_answers(dialog_scores: dict, thr: float, style_pref: dict = None) -> di
 
 
 def threshold_search(dialog_scores: dict, gold: dict, verticals: dict) -> tuple:
-    """One global threshold on OOF train scores maximizing train macro-F1
-    (task 3.2). Candidate thresholds are midpoints of observed per-dialog
-    best scores plus the all-NONE and all-pass extremes.
+    """One global threshold on OOF train scores maximizing the OFFICIAL
+    per-vertical macro-F1 of the task (2*C/(P+T), task 3.2). Candidate
+    thresholds are midpoints of observed per-dialog best scores plus the
+    all-NONE and all-pass extremes.
 
     The sweep selects on UNRECONCILED best spans (style reconciliation is
     post-hoc and deliberately never enters the threshold decision); it is
@@ -1042,34 +1113,29 @@ def threshold_search(dialog_scores: dict, gold: dict, verticals: dict) -> tuple:
     The incremental counting prices every dialog, including the ones that
     carry no candidates (they answer NONE at every threshold), so the
     denominator equals the val rows' denominator.
+
+    State is four integers per vertical: T is constant over the sweep, P counts
+    passed dialogs (every pass answers a span, so a price), and C counts passed
+    dialogs whose best span equals the gold string. The per-label average does
+    not enter this function.
     """
     best = {}
     for chat, pairs in dialog_scores.items():
         if pairs:
             s, span = max(pairs)
             best[chat] = (s, span)
-    # dialogs that carry no candidates (absent from dialog_scores, or empty)
+    # Dialogs that carry no candidates (absent from dialog_scores, or empty)
     # never pass: they answer NONE at every threshold and are part of the
-    # metric denominator, exactly like the val rows.
-    for c in gold:
-        if c not in best:
-            best[c] = (-1.0, NONE)
+    # metric's T denominators alone. They are deliberately NOT staged as
+    # (-1.0, NONE) events: a NONE answer is not a price, so counting one as a
+    # pass would inflate P and C at the all-pass extreme.
     if not best:
         return 0.5, 0.0
 
-    labels_by_v = {v: {NONE} | {gold[c] for c in gold
-                              if verticals[c] == v and gold[c] != NONE}
-                   for v in VERTICALS}
-    total_gold: dict = {}
-    total_none = {v: 0 for v in VERTICALS}
-    dialogs_v = {v: 0 for v in VERTICALS}
+    total_gold = {v: 0 for v in VERTICALS}      # T: priced gold dialogs
     for c, g in gold.items():
-        v = verticals[c]
-        dialogs_v[v] += 1
-        if g == NONE:
-            total_none[v] += 1
-        else:
-            total_gold[(v, g)] = total_gold.get((v, g), 0) + 1
+        if g != NONE:
+            total_gold[verticals[c]] += 1
 
     events = sorted(best.items(), key=lambda kv: -kv[1][0])
     scores_sorted = [s for _, (s, _) in events]
@@ -1077,10 +1143,8 @@ def threshold_search(dialog_scores: dict, gold: dict, verticals: dict) -> tuple:
     cands += [(a + b) / 2 for a, b in zip(scores_sorted, scores_sorted[1:])]
     cands.append(scores_sorted[-1] - 1e-9)
 
-    pc: dict = {}          # (v, span): passed and correct
-    pw: dict = {}          # (v, span): passed and wrong (span in label set)
-    pn_pass = {v: 0 for v in VERTICALS}   # NONE-gold dialogs that passed
-    pnw_pass = {v: 0 for v in VERTICALS}  # priced-gold dialogs that passed
+    passed = {v: 0 for v in VERTICALS}          # P
+    correct = {v: 0 for v in VERTICALS}         # C
     pos = 0
     n = len(events)
     best_thr, best_f1 = cands[0], -1.0
@@ -1090,30 +1154,15 @@ def threshold_search(dialog_scores: dict, gold: dict, verticals: dict) -> tuple:
             chat, (_s, span) = events[pos]
             pos += 1
             v = verticals[chat]
-            if gold[chat] == NONE:
-                pn_pass[v] += 1
-            else:
-                pnw_pass[v] += 1
-            if span in labels_by_v[v]:
-                if gold[chat] == span:
-                    pc[(v, span)] = pc.get((v, span), 0) + 1
-                else:
-                    pw[(v, span)] = pw.get((v, span), 0) + 1
+            if span == NONE:                 # not an answer, no counter moves
+                continue
+            passed[v] += 1
+            if span == gold[chat]:
+                correct[v] += 1
         f1s = []
         for v in VERTICALS:
-            vals = []
-            for lab in labels_by_v[v]:
-                if lab == NONE:
-                    tp = total_none[v] - pn_pass[v]
-                    fp = (dialogs_v[v] - total_none[v]) - pnw_pass[v]
-                    fn = pn_pass[v]
-                else:
-                    tp = pc.get((v, lab), 0)
-                    fp = pw.get((v, lab), 0)
-                    fn = total_gold.get((v, lab), 0) - tp
-                denom = 2 * tp + fp + fn
-                vals.append(2 * tp / denom if denom else 0.0)
-            f1s.append(float(np.mean(vals)) if vals else 0.0)
+            denom = passed[v] + total_gold[v]
+            f1s.append(2.0 * correct[v] / denom if denom else 0.0)
         macro = float(np.mean(f1s))
         if macro > best_f1:
             best_thr, best_f1 = thr, macro
@@ -1460,6 +1509,41 @@ def selfcheck() -> None:
         assert isinstance(fold, int) and 0 <= fold < FOLDS
     print(f"  encoder join fold map covers {len(fold_map)} fixture dialogs  OK")
 
+    # task 1.1 + 1.3 (classifier-official-metric): the official scorer against
+    # the worked example from task.txt and the three boundary cases. Goods:
+    # P=3 (three dialogs answered with a price), T=3 (three priced golds),
+    # C=1 (one exact match) -> F1 = 2*1/(3+3) = 1/3.
+    worked = [("Goods", "5000", "5000"),      # exact match
+              ("Goods", "700", "7000"),       # wrong surface: P and T, no C
+              ("Goods", "3000", NONE),         # missed price: T only
+              ("Goods", NONE, NONE),           # neutral
+              ("Goods", NONE, "1200")]         # false price: P only
+    w_f1s, w_macro, w_counts = macro_f1_by_vertical(worked)
+    assert w_counts["Goods"] == {"P": 3, "T": 3, "C": 1}, w_counts["Goods"]
+    assert abs(w_f1s["Goods"] - 1.0 / 3.0) < 1e-12, w_f1s["Goods"]
+    assert all(w_f1s[v] == 0.0 for v in VERTICALS if v != "Goods")
+    assert abs(w_macro - (1.0 / 3.0) / len(VERTICALS)) < 1e-12, w_macro
+    print(f"  official worked example: Goods P/T/C = 3/3/1 -> F1 = "
+          f"{w_f1s['Goods']:.6f}, macro over {len(VERTICALS)} verticals = "
+          f"{w_macro:.6f}  OK")
+
+    def _one(g, p):
+        """P/T/C of a single Goods row."""
+        return macro_f1_by_vertical([("Goods", g, p)])[2]["Goods"]
+
+    assert _one("5000", "5000") == {"P": 1, "T": 1, "C": 1}
+    assert _one("5000", "500") == {"P": 1, "T": 1, "C": 0}, "wrong surface"
+    assert _one(NONE, "1200") == {"P": 1, "T": 0, "C": 0}, "false price"
+    assert _one(NONE, NONE) == {"P": 0, "T": 0, "C": 0}, "NONE-NONE is neutral"
+    print("  official boundaries: wrong surface, false price, NONE-NONE  OK")
+
+    # task 1.2: the label average stays a separate diagnostic and still scores
+    # the proxy-era worked table; it must not be the official number.
+    l_f1s, l_macro = label_macro_f1_by_vertical(worked)
+    assert abs(l_macro - w_macro) > 1e-6, "the diagnostics must differ here"
+    print(f"  label-average diagnostic on the same rows: macro = {l_macro:.6f} "
+          f"(official {w_macro:.6f})  OK")
+
     # recall tables kept on train and val (the recall floor of the shipped
     # generator: train 0.9810, val 0.9763)
     train_rows = cr.recall_rows(train, wp, tp, "train")
@@ -1581,11 +1665,17 @@ def main(train_only: bool = False) -> None:
     # threshold decision; design decision 3). The reported/logged OOF macro
     # uses reconciled answers so it is comparable to the val number.
     thr, train_macro_unrecon = threshold_search(dialog_scores, gold, verticals)
-    oof_f1s, oof_macro = _oof_per_vertical(dialog_scores, gold, verticals, thr, style_pref)
-    print(f"[train] selected global NONE threshold = {thr:.6f} "
-          f"(OOF train macro-F1 = {oof_macro:.4f}, unreconciled {train_macro_unrecon:.4f})")
+    (_, oof_f1s, oof_macro, oof_counts,
+     oof_label_f1s, oof_label_macro) = _oof_per_vertical(
+        dialog_scores, gold, verticals, thr, style_pref)
+    print(f"[train] selected global NONE threshold = {thr:.6f}")
+    print(f"  [train] official Stepik macro-F1 (2*C/(P+T)) = {oof_macro:.4f} "
+          f"(unreconciled sweep {train_macro_unrecon:.4f})")
     for v in VERTICALS:
-        print(f"  [train] {v:<9} OOF F1 = {oof_f1s[v]:.4f}")
+        c = oof_counts[v]
+        print(f"  [train] {v:<9} OOF F1 = {oof_f1s[v]:.4f}  "
+              f"P/T/C = {c['P']}/{c['T']}/{c['C']}")
+    print(f"  [train] label-average macro-F1 (diagnostic) = {oof_label_macro:.4f}")
     train_counts = (len(X_train), int(y_train.sum()), train.chat_id.nunique())
 
     if train_only:
@@ -1598,10 +1688,17 @@ def main(train_only: bool = False) -> None:
                     "train_split": "train", "eval_split": "none",
                     "encoder_score": encoder_name or "none",
                     "source_change": "classifier-deal-closure"},
-            metrics={"oof_train_macro_f1": oof_macro, "none_threshold": thr,
-                     **{f"oof_train_{v.lower()}_f1": oof_f1s[v] for v in VERTICALS}},
-            tags={"stage": "train-only", "source_change": "classifier-deal-closure"},
-            summary=_run_log_text(thr, oof_f1s, oof_macro, train_counts=train_counts))
+            metrics={"oof_train_macro_f1": oof_macro,
+                     "oof_train_label_macro_f1": oof_label_macro,
+                     "none_threshold": thr,
+                     **{f"oof_train_{v.lower()}_f1": oof_f1s[v] for v in VERTICALS},
+                     **{f"oof_train_{v.lower()}_label_f1": oof_label_f1s[v]
+                        for v in VERTICALS}},
+            tags={"stage": "train-only", "source_change": "classifier-deal-closure",
+                  "metric_schema": "official-stepik-v1"},
+            summary=_run_log_text(thr, oof_f1s, oof_macro, oof_counts=oof_counts,
+                                  oof_label_macro=oof_label_macro,
+                                  train_counts=train_counts))
         return
 
     # refit on all train, then evaluate val EXACTLY ONCE (task 4.1)
@@ -1631,17 +1728,21 @@ def main(train_only: bool = False) -> None:
     val_dialogs = {c: [] for c in val.chat_id}
     val_dialogs.update(group_runs(val_chats, val_scores, val_spans))
 
-    answers = pick_answers(val_dialogs, thr, style_pref)
-    rows = []
-    for row in val.itertuples():
-        rows.append((row.vertical, str(row.target).strip(), answers[row.chat_id]))
-    f1s, macro = macro_f1_by_vertical(rows)
+    val_gold = {row.chat_id: str(row.target).strip() for row in val.itertuples()}
+    val_verticals = {row.chat_id: row.vertical for row in val.itertuples()}
+    (_, val_f1s, val_macro, val_counts,
+     val_label_f1s, val_label_macro) = _oof_per_vertical(
+        val_dialogs, val_gold, val_verticals, thr, style_pref)
 
     print(f"\n[val] evaluated once with frozen threshold {thr:.6f}")
+    print(f"  official Stepik macro-F1 (2*C/(P+T)) = {val_macro:.4f}")
     for v in VERTICALS:
-        print(f"  {v:<9} F1 = {f1s[v]:.4f}")
-    print(f"  macro-F1 = {macro:.4f}")
-    print(f"  (baseline 0.383; public reference without BERT 0.817)")
+        c = val_counts[v]
+        print(f"  {v:<9} F1 = {val_f1s[v]:.4f}  "
+              f"P/T/C = {c['P']}/{c['T']}/{c['C']}")
+    print(f"  label-average macro-F1 (diagnostic) = {val_label_macro:.4f}")
+    print("  official reference: public non-BERT 0.817; "
+          "proxy-era shipped val 0.7710 was the label average, not this metric")
 
     # optional mlflow tracking: one run per execution. val was already scored
     # exactly once above; logging reads those numbers (no second val pass).
@@ -1652,12 +1753,22 @@ def main(train_only: bool = False) -> None:
                 "train_split": "train", "eval_split": "val",
                 "encoder_score": encoder_name or "none",
                 "source_change": "classifier-deal-closure"},
-        metrics={"oof_train_macro_f1": oof_macro, "val_macro_f1": macro,
+        metrics={"oof_train_macro_f1": oof_macro, "val_macro_f1": val_macro,
+                 "oof_train_label_macro_f1": oof_label_macro,
+                 "val_label_macro_f1": val_label_macro,
                  "none_threshold": thr,
                  **{f"oof_train_{v.lower()}_f1": oof_f1s[v] for v in VERTICALS},
-                 **{f"val_{v.lower()}_f1": f1s[v] for v in VERTICALS}},
-        tags={"stage": "train+val", "source_change": "classifier-deal-closure"},
-        summary=_run_log_text(thr, oof_f1s, oof_macro, val_f1s=f1s, val_macro=macro,
+                 **{f"oof_train_{v.lower()}_label_f1": oof_label_f1s[v]
+                    for v in VERTICALS},
+                 **{f"val_{v.lower()}_f1": val_f1s[v] for v in VERTICALS},
+                 **{f"val_{v.lower()}_label_f1": val_label_f1s[v]
+                    for v in VERTICALS}},
+        tags={"stage": "train+val", "source_change": "classifier-deal-closure",
+              "metric_schema": "official-stepik-v1"},
+        summary=_run_log_text(thr, oof_f1s, oof_macro, oof_counts=oof_counts,
+                              oof_label_macro=oof_label_macro,
+                              val_f1s=val_f1s, val_macro=val_macro,
+                              val_counts=val_counts, val_label_macro=val_label_macro,
                               train_counts=train_counts))
 
 

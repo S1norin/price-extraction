@@ -1,67 +1,80 @@
-# HANDOFF — 34-column matrix shipped and validated, the official metric is next
+# HANDOFF — official Stepik metric is now the objective, val 0.8210
 
-## Where this stands (2026-12-14 15:40)
-The OpenSpec change `classifier-cross-candidate-features` is complete,
-archived under `openspec/changes/archive/2026-12-14-classifier-cross-candidate-features/`,
-and its delta is synced into `openspec/specs/candidate-classification/spec.md`.
-Two label-free columns, `is_last_price_turn` and `surface_len`, join the
-hand-crafted list, taking it from 29 to 31 names and the shipped matrix from
-32 to 34 columns with the tiny2 encoder.
+## Where this stands (2026-12-14 16:05)
+The OpenSpec change `classifier-official-metric` is implemented, measured and
+confirmed by its one validation run. All 17 tasks are checked; the change is
+not archived yet.
 
-Measured effect at the fixed reference threshold `0.298521`, official Stepik
-metric, shipped reconciliation applied:
+`classifier.py` now tunes and reports the task's own metric: per vertical
+`F1 = 2*C/(P+T)` on exact string match (`P` = dialogs answered with a price,
+`T` = priced gold dialogs, `C` = exact matches), macro-averaged over the four
+verticals. The threshold sweep keeps its sorted-event structure but carries
+four counters per vertical instead of one counter per distinct price string.
+The per-label F1 average stays as a diagnostic under explicit `*_label_*`
+names and no longer decides anything. MLflow runs carry the tag
+`metric_schema=official-stepik-v1`.
 
-| | 32 columns | 34 columns |
+| quantity | OOF train | val |
 |---|---|---|
-| official macro | 0.8141 | **0.8210** |
-| Goods | 0.8902 | 0.8925 |
-| Transport | 0.8949 | 0.9001 |
-| Realty | 0.8220 | 0.8366 |
-| Services | 0.6494 | 0.6548 |
+| selected threshold (frozen) | 0.300221 | 0.300221 |
+| official macro-F1 | **0.8218** | **0.8210** |
+| Goods | 0.8929 | 0.9160 |
+| Transport | 0.9001 | 0.9134 |
+| Realty | 0.8369 | 0.8254 |
+| Services | 0.6572 | 0.6292 |
+| label-average macro (diagnostic) | 0.7660 | 0.7898 |
 
-Validation was spent exactly once for this configuration: MLflow run
-`168f9c3a808f4e68810fbae9672b9c7b`, table `scores/tiny2_val.csv`, model
-`models/tiny2_fulltrain.pt`. Official val macro `0.8193` at the frozen
-`0.298521`, and `0.7929` at the code-selected `0.035300`. Both are above the
-proxy-era `0.7710` and the official `0.8193` is above the public non-BERT
-reference `0.817`. Every figure and the four-condition ship bar are in the
-archived change's `measurements.md`.
+The threshold moved from the label-average optimum `0.035300` to `0.300221`.
+The official-optimal threshold transferred (0.8218 train -> 0.8210 val), and
+the val official number is above the public non-BERT reference `0.817` and the
+proxy-era `0.7710`. MLflow run `f546a735fe2e49c3807a582f54118909` is the single
+val run for this configuration. Full record, including the comparison table:
+`openspec/changes/classifier-official-metric/measurements.md`.
 
-`--train-only --scores scores/tiny2_oof_train.csv` on this tree reproduces
-threshold `0.035300`, label macro `0.8047`, Goods `0.8506`, Transport
-`0.8495`, Realty `0.8295`, Services `0.6894`, at
-`OOF scores in [0.0001, 0.9964]`.
+## What was fixed on the way, so it is not re-discovered
+- The first version of the official sweep selected `-1.000000` with an
+  unreconciled macro of `0.9315`. Cause: candidate-less dialogs were staged as
+  `(-1.0, NONE)` events by the old per-label sweep, and under the official
+  counters they passed at the last candidate threshold and counted as exact
+  NONE-NONE matches, inflating `P` and `C` together. Fixed by dropping those
+  phantom events and skipping any `NONE` span before the counters. A synthetic
+  check now asserts the sweep equals a brute-force scan over the same
+  candidate thresholds.
+- Two numbers in the change's task text predate the cross-candidate change and
+  do not match the current matrix: the label-average `--train-only` line is
+  `0.8047` at `0.035300` (not `0.8002` at `0.045506`, which were the 32-column
+  figures), and the official OOF macro is `0.8218` (not the `[0.812, 0.815]`
+  band written for the 32-column matrix). Recorded in `measurements.md`.
 
 ## What is next
 
-1. `classifier-official-metric` is proposed and **not started** (20 tasks,
-   all open): `openspec/changes/classifier-official-metric/`. It replaces the
-   per-label threshold objective with the Stepik `2*C/(P+T)` metric, keeps the
-   per-label average as a named diagnostic, and is worth **+2.9 official
-   points** on the same predictions without a model change (`0.7850` at the
-   current `0.045506` against `0.8134` at the official optimum `0.2985`). Its
-   own validation run is unspent. This is the largest measured lever left and
-   every later comparison should be made under it.
+1. Archive `classifier-official-metric`: sync its delta into
+   `openspec/specs/candidate-classification/spec.md` and move the change under
+   `openspec/changes/archive/` (not done yet).
 2. `classifier-bert-span-scorer` task `4.2` (modernbert OOF table) is still
-   unmeasured. The GPU is **idle right now** (24.5 GB card, 1 MiB in use), so
-   this is runnable; it needs about 20 GB. Task `4.3` is effectively satisfied
-   by the tiny2 val run above, and `4.5` does not fire because `0.8002` beats
-   `0.7529`.
+   unmeasured; the GPU was idle at 15:32 (24.5 GB card, 1 MiB used) and the run
+   needs about 20 GB. Task `4.3` is effectively satisfied by the tiny2 val run,
+   and `4.5` does not fire because `0.8002` beats `0.7529`. Note that any
+   encoder comparison should now be reported under the official metric.
+3. `source_change` in the MLflow params and tags still says
+   `classifier-deal-closure` in every run; it has been stale since the
+   cross-candidate change. It is unrelated to the metric work and was left
+   untouched.
 
-## The two encoders of the score column
+## The score column and the two encoders
 | | `cointegrated/rubert-tiny2` | `deepvk/RuModernBERT-base` |
 |---|---|---|
 | parameters | 12M | 150M |
 | ceiling | 2,048 | 8,192 |
 | train dialogs truncated | 3 | 0 |
-| OOF label macro-F1 | **0.8002** (32 cols) | not measured |
-| OOF official macro | 0.8210 (34 cols) | not measured |
+| OOF official macro-F1 | **0.8218** (34 cols, this run) | not measured |
+| val official macro-F1 | **0.8210** | not measured |
 
 `DeepPavlov/rubert-base-cased-conversational` was dropped: it ships no
 `tokenizer.json`, so `AutoTokenizer.from_pretrained` fails on transformers 5.22
 and a fast tokenizer built from its `vocab.txt` returned `[UNK]` throughout.
 
-## What was fixed on the way, so it is not re-discovered
+## What was fixed on the way in the score column
 - The join key is the **message-local** offset from `dialog_candidates_pos`
   (`local_start`/`local_end`), never `start - msg_start`. Head-and-tail
   truncation shifts the dialog-global offsets but not the message-local ones,
@@ -75,18 +88,16 @@ and a fast tokenizer built from its `vocab.txt` returned `[UNK]` throughout.
 - A single wide dialog OOMs eager attention no matter how batches are split,
   which is what `--max-width` is for. `expandable_segments` caused a
   `c10::Error` core dump and is not used.
-- The metric the code selects on is the per-label average, and it puts the
-  threshold at `0.035300`, which is 0.8 official points below the official
-  optimum. Do not read the printed threshold as an official-metric choice
-  until `classifier-official-metric` lands.
 
 ## Verified constraints
 - `classifier.py` runs with the joined column and with `torch` and
   `transformers` genuinely unimportable; the lightgbm/xgboost/catboost
-  assertion still holds.
-- `data/` is untouched; the pipeline stays three root-level modules;
-  the NONE threshold is still one global value with no per-vertical branch.
+  assertion still holds. No import line changed in this change.
+- `data/` is untouched and `candidate_recall.py` is byte-identical; the
+  pipeline stays three root-level modules; the NONE threshold is still one
+  global value with no per-vertical branch.
 - Recall floors intact: train 0.9810, val 0.9763.
+- `--skip-selfcheck` still bypasses the selfcheck fixtures.
 
 ---
 
