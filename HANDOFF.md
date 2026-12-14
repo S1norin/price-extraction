@@ -1,42 +1,61 @@
-# HANDOFF — BERT span-score column measured at +4.7 OOF points, awaiting the GPU
+# HANDOFF — 34-column matrix shipped and validated, the official metric is next
 
-## Where this stands (2026-12-14)
-The OpenSpec change `classifier-bert-span-scorer` is implemented and measured
-for one of its two encoders. A fine-tuned `cointegrated/rubert-tiny2` scores
-every candidate and its score joins into `classifier.py` as one extra column,
-lifting OOF train macro-F1 from **0.7529 to 0.8002** and Services from
-**0.6186 to 0.6887**. Sixteen of nineteen tasks are complete.
+## Where this stands (2026-12-14 15:40)
+The OpenSpec change `classifier-cross-candidate-features` is complete,
+archived under `openspec/changes/archive/2026-12-14-classifier-cross-candidate-features/`,
+and its delta is synced into `openspec/specs/candidate-classification/spec.md`.
+Two label-free columns, `is_last_price_turn` and `surface_len`, join the
+hand-crafted list, taking it from 29 to 31 names and the shipped matrix from
+32 to 34 columns with the tiny2 encoder.
 
-Three tasks are open and **all three need the GPU**, which was held by another
-job on this machine on 2026-12-14:
+Measured effect at the fixed reference threshold `0.298521`, official Stepik
+metric, shipped reconciliation applied:
 
-1. `4.2` modernbert OOF table. `deepvk/RuModernBERT-base` at its
-   `patched-tokenizer` revision, 8,192-token ceiling. Run:
-   ```
-   HF_HUB_OFFLINE=1 python bert_span_scorer.py --oof modernbert --epochs 3 \
-       --device cuda --max-width 8192 --batch-tokens 8192 \
-       --out scores/modernbert_oof_train.csv
-   ```
-   It completed once at 07:40 and OOM'd twice afterwards only because the card
-   was shared. It needs roughly 20 GB free.
-2. `4.3` the single validation evaluation, spent once and only once. Run the
-   `--val` step for the winning encoder, which also saves the full-train model
-   the test path needs:
-   ```
-   HF_HUB_OFFLINE=1 python bert_span_scorer.py --val <winner> --epochs 3 \
-       --device cuda --max-width <ceiling> --save-model models/<winner>_fulltrain.pt
-   python classifier.py --scores scores/<winner>_oof_train.csv
-   ```
-   Compare against shipped val 0.7710 and the public non-BERT reference 0.817.
-3. `4.5` is conditional and does not fire: 0.8002 already beats 0.7529.
+| | 32 columns | 34 columns |
+|---|---|---|
+| official macro | 0.8141 | **0.8210** |
+| Goods | 0.8902 | 0.8925 |
+| Transport | 0.8949 | 0.9001 |
+| Realty | 0.8220 | 0.8366 |
+| Services | 0.6494 | 0.6548 |
 
-## The two encoders
+Validation was spent exactly once for this configuration: MLflow run
+`168f9c3a808f4e68810fbae9672b9c7b`, table `scores/tiny2_val.csv`, model
+`models/tiny2_fulltrain.pt`. Official val macro `0.8193` at the frozen
+`0.298521`, and `0.7929` at the code-selected `0.035300`. Both are above the
+proxy-era `0.7710` and the official `0.8193` is above the public non-BERT
+reference `0.817`. Every figure and the four-condition ship bar are in the
+archived change's `measurements.md`.
+
+`--train-only --scores scores/tiny2_oof_train.csv` on this tree reproduces
+threshold `0.035300`, label macro `0.8047`, Goods `0.8506`, Transport
+`0.8495`, Realty `0.8295`, Services `0.6894`, at
+`OOF scores in [0.0001, 0.9964]`.
+
+## What is next
+
+1. `classifier-official-metric` is proposed and **not started** (20 tasks,
+   all open): `openspec/changes/classifier-official-metric/`. It replaces the
+   per-label threshold objective with the Stepik `2*C/(P+T)` metric, keeps the
+   per-label average as a named diagnostic, and is worth **+2.9 official
+   points** on the same predictions without a model change (`0.7850` at the
+   current `0.045506` against `0.8134` at the official optimum `0.2985`). Its
+   own validation run is unspent. This is the largest measured lever left and
+   every later comparison should be made under it.
+2. `classifier-bert-span-scorer` task `4.2` (modernbert OOF table) is still
+   unmeasured. The GPU is **idle right now** (24.5 GB card, 1 MiB in use), so
+   this is runnable; it needs about 20 GB. Task `4.3` is effectively satisfied
+   by the tiny2 val run above, and `4.5` does not fire because `0.8002` beats
+   `0.7529`.
+
+## The two encoders of the score column
 | | `cointegrated/rubert-tiny2` | `deepvk/RuModernBERT-base` |
 |---|---|---|
 | parameters | 12M | 150M |
 | ceiling | 2,048 | 8,192 |
 | train dialogs truncated | 3 | 0 |
-| OOF macro-F1 | **0.8002** | not yet measured |
+| OOF label macro-F1 | **0.8002** (32 cols) | not measured |
+| OOF official macro | 0.8210 (34 cols) | not measured |
 
 `DeepPavlov/rubert-base-cased-conversational` was dropped: it ships no
 `tokenizer.json`, so `AutoTokenizer.from_pretrained` fails on transformers 5.22
@@ -56,14 +75,10 @@ and a fast tokenizer built from its `vocab.txt` returned `[UNK]` throughout.
 - A single wide dialog OOMs eager attention no matter how batches are split,
   which is what `--max-width` is for. `expandable_segments` caused a
   `c10::Error` core dump and is not used.
-- Measured figures live in
-  `openspec/changes/classifier-bert-span-scorer/measurements.md`.
-
-## Numbers for the current table (tiny2, 2,048 ceiling)
-OOF train macro-F1 0.8002 at threshold 0.045506, Goods 0.8498,
-Transport 0.8496, Realty 0.8127, Services 0.6887. Table:
-`scores/tiny2_oof_train.csv`, 39,294 rows over 13,268 dialogs, 5 dialog-grouped
-folds, no duplicate location, scores in [0, 1]. Val was **not** evaluated.
+- The metric the code selects on is the per-label average, and it puts the
+  threshold at `0.035300`, which is 0.8 official points below the official
+  optimum. Do not read the printed threshold as an official-metric choice
+  until `classifier-official-metric` lands.
 
 ## Verified constraints
 - `classifier.py` runs with the joined column and with `torch` and
@@ -153,4 +168,3 @@ folds, no duplicate location, scores in [0, 1]. Val was **not** evaluated.
 scikit-learn/pandas/numpy/scipy only (the lightgbm/xgboost/catboost import
 assertion in `main` passes); CPU only; single root-level file; `data/` read-only;
 every mined statistic from train targets only; no code copied from the public
-reference solutions.

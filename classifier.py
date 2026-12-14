@@ -9,7 +9,10 @@ leakage-free TF-IDF feature columns (context_score, dialog_prior) to the
 hand-crafted matrix; see openspec/changes/classifier-tfidf-stage2/. The
 classifier-deal-closure change appends seven negotiation-outcome columns
 and reconciles same-value surface variants at answer selection; see
-openspec/changes/classifier-deal-closure/.
+openspec/changes/classifier-deal-closure/. The
+classifier-cross-candidate-features change appends two label-free columns,
+the buyer's last numeric turn and the verbatim span length; see
+openspec/changes/classifier-cross-candidate-features/.
 
 Constraints honored (design.md): scikit-learn only, CPU only, every mined
 statistic comes from train targets only, validation is evaluated exactly
@@ -126,9 +129,14 @@ DEAL_FEATURES = ["value_in_question", "dimension_adjacent", "time_slot",
                  "model_number", "no_buyer_ack", "ends_in_hesitation",
                  "third_party_quote"]
 
-# The deal-closure columns are part of the hand-crafted matrix built by
-# dialog_features, so they extend FEATURES (22 base names -> 29).
-FEATURES = FEATURES + DEAL_FEATURES
+# cross-candidate (classifier-cross-candidate-features) appended columns:
+# the buyer's last numeric turn and the verbatim span length. Both are
+# label-free and computed from the candidate list and the span text.
+CROSS_CANDIDATE_FEATURES = ["is_last_price_turn", "surface_len"]
+
+# The deal-closure and cross-candidate columns are part of the hand-crafted
+# matrix built by dialog_features (22 base names -> 29 -> 31).
+FEATURES = FEATURES + DEAL_FEATURES + CROSS_CANDIDATE_FEATURES
 
 
 # --------------------------------------------- surface-style preference (2.1)
@@ -880,6 +888,12 @@ def dialog_features(msgs: list, cands: list, prior: float,
             "no_buyer_ack": no_buyer_ack,
             "ends_in_hesitation": int(hesitation and not accept_suffix[mi]),
             "third_party_quote": int(any(w in text.lower() for w in RETOLD_WORDS)),
+            # cross-candidate group (classifier-cross-candidate-features):
+            # label-free, computed from the candidate list and span text only
+            "is_last_price_turn": int(
+                not any(x is not None for x in cand_vals[idx + 1:])
+            ),
+            "surface_len": len(span),
         })
     return feats
 
@@ -1195,8 +1209,12 @@ def selfcheck() -> None:
 
     # deal-closure columns extend FEATURES and the matrix keeps one row per
     # candidate, aligned with y / chats / spans
-    assert len(FEATURES) == 29, f"FEATURES should be 29 columns (22 base + 7 deal-closure), got {len(FEATURES)}"
-    print(f"  FEATURES = {len(FEATURES)} columns  OK")
+    assert len(FEATURES) == 31, f"FEATURES should be 31 columns (22 base + 7 deal-closure + 2 cross-candidate), got {len(FEATURES)}"
+    assert FEATURES[22:29] == DEAL_FEATURES, "the 7 deal-closure names must stay in place"
+    assert FEATURES[-2:] == CROSS_CANDIDATE_FEATURES, "the two cross-candidate names must be appended"
+    assert len(FEATURES) + len(STAGE2_FEATURES) == 33, "33 matrix columns without the encoder"
+    assert len(FEATURES) + len(STAGE2_FEATURES) + 1 == 34, "34 matrix columns with the encoder"
+    print(f"  FEATURES = {len(FEATURES)} columns (33 without encoder, 34 with)  OK")
     sub = train.head(20)
     X_sub, _, chats_sub, spans_sub = build_dataset(sub, wp, tp, priors)
     assert list(X_sub.columns) == FEATURES, "feature column order must follow FEATURES"
@@ -1205,6 +1223,48 @@ def selfcheck() -> None:
     assert len(X_sub) == n_cand_sub == len(chats_sub) == len(spans_sub)
     print(f"  FEATURES = {len(FEATURES)} columns, {len(X_sub)} candidate rows on "
           f"{len(sub)} dialogs  OK")
+
+    # classifier-cross-candidate-features task 2.1: the last-price-turn flag
+    # clears on an earlier candidate when a later candidate carries a number.
+    last_dlg = [
+        {"side": False, "text": "За 5000 заберу"},
+        {"side": True, "text": "Хорошо"},
+        {"side": False, "text": "А если 2 штуки?"},
+    ]
+    last_cands = cr.dialog_candidates_pos(last_dlg, wp, tp)
+    last_feats = dialog_features(last_dlg, last_cands, priors["Goods"])
+    flags = [f["is_last_price_turn"] for f in last_feats]
+    print(f"  cross-candidate last-turn on {[c[0] for c in last_cands]} -> {flags}")
+    assert len(last_cands) >= 2, "last-turn fixture needs at least two candidates"
+    assert flags[0] == 0, "an earlier candidate with a later number must be 0"
+    assert flags[-1] == 1, "the final numeric candidate must be 1"
+
+    # task 2.2: surface_len is the verbatim span length.
+    surface_dlg = [{"side": False, "text": "За 12,5к заберу"}]
+    surface_feats = dialog_features(surface_dlg, [("12,5к", 0, 2, 7)], priors["Goods"])
+    longer_feats = dialog_features(surface_dlg, [("12,5кк", 0, 2, 8)], priors["Goods"])
+    print(f"  cross-candidate surface_len 5/6 -> "
+          f"{surface_feats[0]['surface_len']}/{longer_feats[0]['surface_len']}")
+    assert surface_feats[0]["surface_len"] == 5, "12,5к must be 5 characters"
+    assert longer_feats[0]["surface_len"] == 6, "one appended character must add one"
+
+    # task 2.4: the two features read no target. The same dialog with a price
+    # target and with NONE must produce identical feature rows.
+    freedom_dlg = [{"side": False, "text": "5000"}]
+    freedom_df = pd.DataFrame([
+        {"chat_id": "fixture-price", "vertical": "Goods", "msgs": freedom_dlg,
+         "target": "5000"},
+        {"chat_id": "fixture-none", "vertical": "Goods", "msgs": freedom_dlg,
+         "target": "NONE"},
+    ])
+    Xf, yf, _, _ = build_dataset(freedom_df, wp, tp, priors)
+    nf = len(cr.dialog_candidates_pos(freedom_dlg, wp, tp))
+    assert nf > 0, "label-freedom fixture needs a candidate"
+    pd.testing.assert_frame_equal(
+        Xf.iloc[:nf].reset_index(drop=True), Xf.iloc[nf:].reset_index(drop=True))
+    assert int(yf[:nf].sum()) >= 1, "the priced copy must keep its positive candidate"
+    assert int(yf[nf:].sum()) == 0, "the NONE copy has no positive candidate"
+    print(f"  cross-candidate features are label-free on {nf} candidate(s)  OK")
 
     # task 1.1: deal-closure extractors. The dimension / time-slot / model
     # fragments are the Services false-price excerpts from the autopsy dump;
