@@ -3,32 +3,15 @@
 Stage 2 of the extraction pipeline: score every verbatim candidate produced
 by candidate_recall.py as "is this the buyer's acceptable price", select one
 answer per dialog, and apply a single global NONE threshold tuned on
-out-of-fold train scores. See openspec/changes/classifier-classic-stack/
-for the contract. The classifier-tfidf-stage2 change appends two
-leakage-free TF-IDF feature columns (context_score, dialog_prior) to the
-hand-crafted matrix; see openspec/changes/classifier-tfidf-stage2/. The
-classifier-deal-closure change appends seven negotiation-outcome columns
-and reconciles same-value surface variants at answer selection; see
-openspec/changes/classifier-deal-closure/. The
-classifier-cross-candidate-features change appends two label-free columns,
-the buyer's last numeric turn and the verbatim span length; see
-openspec/changes/classifier-cross-candidate-features/. The
-classifier-official-metric change makes the task's own metric the objective
-and the headline; see openspec/changes/classifier-official-metric/.
+out-of-fold train scores. Feature block construction, text views, fitted
+providers, and external score alignment live in features.py; this module
+keeps training, threshold search, evaluation, reconciliation, MLflow, and
+bundle persistence.
 
 Metric contract: the official Stepik metric is F1 = 2*C/(P+T) per vertical
 (P = dialogs answered with a price, T = dialogs whose gold target is a price,
 C = exact string matches), and its equal-weight macro over the four verticals
-is the headline. It is the only objective of the threshold search and it is
-what MLflow logs under the plain metric names. The per-label F1 average is a
-diagnostic only: it is printed and logged under explicit `*_label_*` names,
-and it never selects the threshold. The two are never mixed in one comparison.
-
-Constraints honored (design.md): scikit-learn only, CPU only, every mined
-statistic comes from train targets only, validation is evaluated exactly
-once with the frozen threshold. No code or feature tables from the public
-reference solutions are used; all vocabularies are hand-written from this
-project's own EDA taxonomy or mined from train.
+is the headline. The per-label F1 average is a diagnostic only.
 """
 
 import importlib.metadata
@@ -41,118 +24,26 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 from datetime import datetime, timezone
 
 import joblib
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import GroupKFold, KFold
+from sklearn.model_selection import GroupKFold
 
 import candidate_recall as cr
+import features as feat
+from features import (
+    VERTICALS, NONE, FOLDS, FEATURES, STAGE2_FEATURES, DEAL_FEATURES,
+    CROSS_CANDIDATE_FEATURES, SCORE_COLUMN, FeatureResources, FeatureConfigError,
+    MissingScoreError, active_columns, align_external_scores, block_manifest,
+    build_eval_matrix, build_oof_matrix, expected_features, fit_full_providers,
+    group_runs, mine_vertical_priors, normalize_value, prepare_dialogs,
+    resolve_blocks, validate_provider_states, _value_matches,
+)
 
-VERTICALS = ("Goods", "Transport", "Realty", "Services")
-NONE = "NONE"
-CONTEXT_CHARS = 60          # +/- chars around the span for frame features
-CONTEXT_WINDOW = 120        # +/- chars around the span for the TF-IDF context window
-NEXT_TURN_MSGS = 2          # seller messages after the buyer's turn to scan
-FOLDS = 5
-
-# ---------------------------------------------------------------- vocabularies
-
-# Offer frame: verbs and price prepositions signalling the buyer's own offer
-# (motivated by the 41.7% NONE-with-digits trap rate and task exclusion rules).
-OFFER_WORDS = [
-    "отдам", "отдаю", "отдад", "готов", "готова", "могу", "можем",
-    "предложу", "заберу", "возьму", "максимум", "не более", "бюджет",
-    "итого", "с меня", "последняя цена", "уступлю", "реально могу",
-]
-OFFER_PREP = re.compile(r"(?<![\w])за(?![\w])|(?<![\w])до(?![\w])")
-
-# Quantity-trap frame: units that mark a number as NOT a price
-# (quantity traps like '1000 шт.', rent-per-unit like 'за квадрат').
-QUANTITY_WORDS = [
-    "шт", "штук", "штука", "штуки", "метр", "метра", "метров", "км",
-    "километр", "год", "года", "лет", "комната", "комнат", "квадрат",
-    "м2", "м²", "час", "часа", "суток", "сутки", "литр", "литра",
-    "кг", "грамм", "дюйм", "мест", "человек",
-]
-
-# Exclusion frames: what the task rules exclude as an answer.
-EXCL_DISCOUNT = ["скидк", "уступк", "сбавк", "дисконт"]
-EXCL_DELIVERY = ["доставк", "сдэк", "пересыл", "отправк", "курьер"]
-EXCL_TRADEIN = ["обмен", "обменя", "доплат", "трейд", "подмен"]
-
-# Seller reaction vocabulary (features, not hard filters: the task counts a
-# buyer offer even when the seller refused).
-REJECT_WORDS = ["дорого", "дороговато", "нет", "не отдам", "снизь", "мало"]
-ACCEPT_WORDS = ["давай", "ок", "окей", "соглас", "договор", "уговор",
-                "по рукам", "беру", "иду на"]
-
-# Deal-closure / negotiation-outcome vocabulary (classifier-deal-closure design
-# decision 2: hand-written from this project's own autopsy of the Services false
-# prices, never taken from the public reference solutions).
-# Hesitation markers that end a price-shopping dialog without a deal.
-HESITATION_WORDS = ["подумаю", "подумаем", "передумаю", "посмотрю",
-                    "подосмотрю", "извините", "спасибо"]
-# Retelling markers: the number belongs to somebody else's deal.
-RETOLD_WORDS = ["нашёл", "нашел", "у другого", "один написал",
-                "говорили", "по объявлениям"]
-# Dimension flanks ('120х90') and glued measure units ('35 кг', '10см').
-DIM_SEPARATOR = re.compile(r"\d\s*[хx×]\s*\d")
-MEASURE_UNITS = ("мм", "см", "кг", "мл", "м", "л")   # longest first
-# Clock-like span: '17:30', '17.30', '17 30' (validated by _is_clock_like).
-TIME_SPAN = re.compile(r"^(\d{1,2})([:.\s])(\d{2})$")
-COLON_TIME = re.compile(r":\d{2}")
-# A Latin letter glued to the span ('a315') or one word before it ('acer a315').
-LATIN_PRECEDES = re.compile(r"[A-Za-z]\s?$")
-
-# Unit multipliers (design decision 2 / task 2.1): thousand family = 1e3,
-# million family = 1e6. 'млрд' is kept in the million family per the task
-# spec grouping ('млн/млрд = 1e6'); Russian billion-scale prices are rare
-# enough in this data that the distinction does not matter.
-UNIT_MULT = {
-    "к": 1e3, "тыс": 1e3, "тысяч": 1e3, "тысящ": 1e3, "тыщ": 1e3,
-    "тысч": 1e3, "тр": 1e3, "т": 1e3, "тысячи": 1e3, "тысяча": 1e3,
-    "млн": 1e6, "мил": 1e6, "мл": 1e6,
-    "миллион": 1e6, "миллиона": 1e6, "миллионов": 1e6,
-    "милион": 1e6, "милиона": 1e6, "милионов": 1e6,
-    "млрд": 1e6, "миллиард": 1e6, "миллиарда": 1e6, "миллиардов": 1e6,
-}
-CURRENCY = {
-    "р": 0, "руб": 0, "рубл": 0, "рублей": 0, "рубля": 0, "руб": 0,
-    "рэ": 0, "доллар": 0, "долларов": 0, "евро": 0, "дирхам": 0,
-    "т.р": 0, "тыс.р": 0, "usd": 0, "eur": 0,
-}
-CURRENCY_SYMBOLS = "₽$€£¥"
-
-FEATURES = [
-    "value_log10", "log_gap_prior", "in_prior_range", "is_phone",
-    "is_word_only", "has_mult", "roundness", "n_digits",
-    "offer_frame", "quantity_trap", "excl_discount", "excl_delivery",
-    "excl_tradein", "interrogative", "seller_echo", "seller_reject",
-    "seller_accept", "seller_counter", "value_rank_frac", "is_dialog_max",
-    "log_scale_gap", "msg_pos_frac",
-]
-
-# stage-2 (classifier-tfidf-stage2) appended columns, design decisions 1-2
-STAGE2_FEATURES = ["context_score", "dialog_prior"]
-
-# deal-closure (classifier-deal-closure) appended columns, design decision 1
-DEAL_FEATURES = ["value_in_question", "dimension_adjacent", "time_slot",
-                 "model_number", "no_buyer_ack", "ends_in_hesitation",
-                 "third_party_quote"]
-
-# cross-candidate (classifier-cross-candidate-features) appended columns:
-# the buyer's last numeric turn and the verbatim span length. Both are
-# label-free and computed from the candidate list and the span text.
-CROSS_CANDIDATE_FEATURES = ["is_last_price_turn", "surface_len"]
-
-# The deal-closure and cross-candidate columns are part of the hand-crafted
-# matrix built by dialog_features (22 base names -> 29 -> 31).
-FEATURES = FEATURES + DEAL_FEATURES + CROSS_CANDIDATE_FEATURES
 
 
 # --------------------------------------------- surface-style preference (2.1)
@@ -198,236 +89,6 @@ def style_strength(span: str, pref: dict) -> int:
     return sum(pref.get(name, 0) for name, pat in STYLE_PATTERNS if pat.search(span))
 
 
-# ---------------------------------------------------------- numeric semantics
-
-def _looks_like_phone(compact: str) -> bool:
-    """7+ digit runs starting with 8/7/+ are phone numbers, not prices."""
-    digits = re.sub(r"\D", "", compact)
-    if len(digits) < 7:
-        return False
-    return compact.startswith("+") or digits[0] in "78"
-
-
-def normalize_value(span: str, after: str = "") -> tuple:
-    """(normalized value or None, is_phone, is_word_only, has_multiplier).
-
-    Handles decimal commas ('12,5'), grouping dots ('1.430.000', '700.000'),
-    glued units ('200т', '20к'), trailing currency ('1000 руб.') and units
-    written just after the span ('300 тыс'). Word-only spans get value None.
-    """
-    s = span.replace("\xa0", " ").strip()
-    if not s:
-        return None, False, False, False
-    compact = re.sub(r"[\s\-()]", "", s)
-    if _looks_like_phone(compact):
-        return None, True, False, False
-    if not re.search(r"\d", s):
-        return None, False, True, False
-
-    tokens = [tok for tok in s.split() if tok]
-    mult = 1.0
-    has_mult = False
-
-    def unit_of(word: str):
-        return UNIT_MULT.get(word), CURRENCY.get(word)
-
-    # trailing unit scan over the span tail
-    while tokens:
-        tok = tokens[-1]
-        glued = re.fullmatch(r"(\d[\d.,]*)([а-яёА-ЯЁ]+)(\.?)", tok)
-        if glued:
-            m, cur = unit_of(glued.group(2).lower())
-            if m:
-                mult *= m
-                has_mult = True
-            if m is not None or cur is not None:
-                # keep the digit part, drop the glued suffix
-                tokens[-1] = glued.group(1)
-                if m is not None:
-                    break
-                continue
-            break
-        # digits + dotted abbreviations ('50т.р', '6т.р.')
-        dotted = re.fullmatch(r"(\d[\d.,]*)([а-яёА-ЯЁ.]+)", tok)
-        if dotted:
-            hit = False
-            for w in re.split(r"[.\s]+", dotted.group(2).lower()):
-                if w in UNIT_MULT:
-                    mult *= UNIT_MULT[w]
-                    has_mult = True
-                    hit = True
-                elif w in CURRENCY:
-                    hit = True
-            if hit:
-                tokens[-1] = dotted.group(1)
-                break
-            break
-        low = tok.lower().rstrip(".")
-        m, cur = unit_of(low)
-        if m:
-            mult *= m
-            has_mult = True
-            tokens.pop()
-            continue
-        if cur is not None:
-            tokens.pop()
-            continue
-        break
-    # embedded currency symbols carry no magnitude; clean the token list
-    cleaned: list = []
-    for tok in tokens:
-        for sym in CURRENCY_SYMBOLS:
-            tok = tok.replace(sym, " ")
-        cleaned.extend(tok.split())
-    tokens = cleaned
-
-    # unit written just after the span ('300 тыс', '5 млн')
-    if after:
-        m = re.match(r"\s*([а-яёА-ЯЁ]+)", after)
-        if m:
-            w = m.group(1).lower().rstrip(".")
-            if w in UNIT_MULT:
-                mult *= UNIT_MULT[w]
-                has_mult = True
-
-    num = "".join(tokens).replace(" ", "")
-    if "," in num:  # decimal comma when 1-2 digits follow it
-        head, _, tail = num.rpartition(",")
-        if tail.isdigit() and len(tail) <= 2 and "," not in tail:
-            num = head + "." + tail
-        else:
-            num = num.replace(",", "")
-    if re.fullmatch(r"\d{1,3}(\.\d{3})+", num):  # grouping dots
-        num = num.replace(".", "")
-    try:
-        value = float(num) * mult
-    except ValueError:
-        return None, False, False, has_mult
-    if value <= 0:
-        return None, False, False, has_mult
-    return value, False, False, has_mult
-
-
-def roundness(value) -> float:
-    """Trailing-zero count of the integer part (capped), a price-likeness cue."""
-    if value is None or not math.isfinite(value):
-        return 0.0
-    iv = int(value)
-    if iv <= 0:
-        return 0.0
-    z = 0
-    while iv % 10 == 0 and z < 6:
-        iv //= 10
-        z += 1
-    return float(z)
-
-
-def mine_vertical_priors(train_df: pd.DataFrame) -> dict:
-    """Median normalized price magnitude per vertical, from TRAIN targets
-    only (task 2.3 leak constraint). Word-only / unparseable targets skipped.
-    """
-    by_vert: dict[str, list] = {v: [] for v in VERTICALS}
-    for row in train_df.itertuples():
-        if row.target == NONE:
-            continue
-        val, _, _, _ = normalize_value(str(row.target).strip())
-        if val is not None and val > 0:
-            by_vert[row.vertical].append(val)
-    priors = {}
-    for v, vals in by_vert.items():
-        priors[v] = float(np.median(vals)) if vals else None
-    return priors
-
-
-# ------------------------------------------------- TF-IDF helper models
-
-def _tfidf_vectorizer() -> TfidfVectorizer:
-    """Word (1,2)-grams, sublinear TF, min_df=3, 30k cap (design decision 4)."""
-    return TfidfVectorizer(analyzer="word", ngram_range=(1, 2), sublinear_tf=True,
-                           min_df=3, max_features=30000,
-                           token_pattern=r"(?u)\b\w+\b")
-
-
-def _logreg(balanced: bool) -> LogisticRegression:
-    """lbfgs logistic regression; the dialog model adds class_weight balanced."""
-    return LogisticRegression(solver="lbfgs", max_iter=1000, random_state=42,
-                              class_weight="balanced" if balanced else None)
-
-
-def candidate_context(text: str, s: int, e: int) -> str:
-    """The +/- CONTEXT_WINDOW-char window around the span inside its buyer
-    message (design decision 2); the span stays inside the window."""
-    return text[max(0, s - CONTEXT_WINDOW): e + CONTEXT_WINDOW]
-
-
-def dialog_text(msgs: list) -> str:
-    """Concatenation of ALL message texts, buyer and seller (design decision 3)."""
-    return " ".join((m.get("text", "") or "") for m in msgs)
-
-
-def context_score_oof(contexts: list, y: np.ndarray, splits: list) -> np.ndarray:
-    """Out-of-fold per-candidate context scores via the given GroupKFold splits
-    (task 2.1). Splits are shared with the GBM loop so no chat straddles."""
-    scores = np.zeros(len(contexts))
-    for tr, te in splits:
-        vec = _tfidf_vectorizer()
-        Xt = vec.fit_transform([contexts[i] for i in tr])
-        clf = _logreg(False).fit(Xt, y[tr])
-        scores[te] = clf.predict_proba(vec.transform([contexts[i] for i in te]))[:, 1]
-    return scores
-
-
-def fit_context_fullfit(train_contexts: list, y_train: np.ndarray) -> dict:
-    """Fit the saveable full-train context model (vectorizer + classifier)."""
-    vec = _tfidf_vectorizer().fit(train_contexts)
-    clf = _logreg(False).fit(vec.transform(train_contexts), y_train)
-    return {"vectorizer": vec, "classifier": clf}
-
-
-def apply_context_fullfit(model: dict, contexts: list) -> np.ndarray:
-    """Score new contexts with a fitted full-train context model."""
-    return model["classifier"].predict_proba(
-        model["vectorizer"].transform(contexts))[:, 1]
-
-
-def context_score_fullfit(train_contexts: list, y_train: np.ndarray,
-                          contexts: list) -> np.ndarray:
-    """Scores for new contexts from a vectorizer+classifier fit on all train
-    contexts only (val labels never enter)."""
-    return apply_context_fullfit(fit_context_fullfit(train_contexts, y_train), contexts)
-
-
-def dialog_prior_oof(dialog_texts: list, y_dialog: np.ndarray) -> np.ndarray:
-    """Out-of-fold per-dialog P(target != NONE) priors via KFold(5) over
-    dialogs (task 2.2); one row per dialog, no within-dialog nesting."""
-    scores = np.zeros(len(dialog_texts))
-    kf = KFold(n_splits=FOLDS, shuffle=True, random_state=42)
-    for tr, te in kf.split(dialog_texts):
-        vec = _tfidf_vectorizer()
-        Xt = vec.fit_transform([dialog_texts[i] for i in tr])
-        clf = _logreg(True).fit(Xt, y_dialog[tr])
-        scores[te] = clf.predict_proba(vec.transform([dialog_texts[i] for i in te]))[:, 1]
-    return scores
-
-
-def fit_dialog_prior_fullfit(train_texts: list, y_dialog: np.ndarray) -> dict:
-    """Fit the saveable full-train dialog prior model (vectorizer + classifier)."""
-    vec = _tfidf_vectorizer().fit(train_texts)
-    clf = _logreg(True).fit(vec.transform(train_texts), y_dialog)
-    return {"vectorizer": vec, "classifier": clf}
-
-
-def apply_dialog_prior_fullfit(model: dict, texts: list) -> np.ndarray:
-    """Score new dialog texts with a fitted full-train dialog prior model."""
-    return model["classifier"].predict_proba(
-        model["vectorizer"].transform(texts))[:, 1]
-
-
-def dialog_prior_fullfit(train_texts: list, y_dialog: np.ndarray,
-                         texts: list) -> np.ndarray:
-    """Priors for new dialogs from a model fit on all train dialogs only."""
-    return apply_dialog_prior_fullfit(
-        fit_dialog_prior_fullfit(train_texts, y_dialog), texts)
 
 
 def fit_final_gbm(X: pd.DataFrame, y: np.ndarray) -> HistGradientBoostingClassifier:
@@ -438,16 +99,16 @@ def fit_final_gbm(X: pd.DataFrame, y: np.ndarray) -> HistGradientBoostingClassif
     return final
 
 
-def add_stage2(X: pd.DataFrame, ctx_scores: np.ndarray,
-               dialog_priors: np.ndarray, dialog_sizes: list) -> pd.DataFrame:
-    """Append context_score and dialog_prior to the feature matrix (task 3.1).
-    The dialog prior repeats across each dialog's contiguous candidate block,
-    keeping rows aligned with y, chats, and spans (design decision 6)."""
-    return pd.concat([
-        X.reset_index(drop=True),
-        pd.DataFrame({"context_score": np.asarray(ctx_scores, dtype=float),
-                      "dialog_prior": np.repeat(dialog_priors, dialog_sizes)}),
-    ], axis=1)
+def _candidate_labels(batch, targets: list) -> np.ndarray:
+    """Candidate labels from train targets, aligned with batch candidate rows."""
+    if len(targets) != batch.n_dialogs:
+        raise ValueError(f"expected {batch.n_dialogs} targets, got {len(targets)}")
+    y = []
+    for target, d in zip(targets, range(batch.n_dialogs)):
+        start, end = batch.row_offsets[d], batch.row_offsets[d + 1]
+        for span, _mi, _s, _e in batch.candidates[start:end]:
+            y.append(int(span.strip() == target) if target != NONE else 0)
+    return np.asarray(y, dtype=int)
 
 
 # ------------------------------------------------- encoder score-table join
@@ -465,16 +126,11 @@ MLFLOW_FLAG = "--mlflow"
 TRAIN_ONLY_FLAG = "--train-only"
 SKIP_SELFCHECK_FLAG = "--skip-selfcheck"
 DEFAULT_BERT_SCORES = os.path.join("scores", "tiny2_oof_train.csv")
-SCORE_COLUMN = "encoder_score"
-BUNDLE_SCHEMA = "price-prediction-bundle-v1"
+BUNDLE_SCHEMA = "price-prediction-bundle-v2"
 BUNDLE_MANIFEST = "manifest.json"
 BUNDLE_CLASSIFIER = "classifier.joblib"
 BUNDLE_ENCODER = "encoder.pt"
 KNOWN_ENCODERS = ("tiny2", "modernbert")
-
-
-class MissingScoreError(RuntimeError):
-    """A generated candidate has no record in the score table."""
 
 
 def load_score_table(path: str) -> pd.DataFrame:
@@ -515,35 +171,18 @@ def dialog_fold_map(chat_ids, n_splits: int = FOLDS) -> dict:
     return out
 
 
-def join_scores(df: pd.DataFrame, word_pattern, tail_pattern,
-                table: pd.DataFrame) -> np.ndarray:
-    """One score per generated candidate, row-aligned with `build_dataset`.
+def join_scores(batch, table: pd.DataFrame, column: str = SCORE_COLUMN) -> np.ndarray:
+    """One score per generated candidate, row-aligned with the DialogBatch.
 
-    Rows are looked up by candidate location, not by position, so a table written
-    in a different order still joins correctly. A candidate with no record stops
-    the run naming its location rather than being imputed.
+    Rows are looked up by candidate location, not by position, so a table
+    written in a different order still joins correctly. A candidate with no
+    record stops the run naming its location rather than being imputed.
     """
-    index = {(int(r.chat_id), int(r.msg_index), int(r.span_start), int(r.span_end)):
-             float(r.score) for r in table.itertuples()}
-    scores: list[float] = []
-    for row in df.itertuples():
-        for span, msg_index, start, end in cr.dialog_candidates_pos(
-                row.msgs, word_pattern, tail_pattern):
-            key = (int(row.chat_id), int(msg_index), int(start), int(end))
-            if key not in index:
-                raise MissingScoreError(
-                    f"no score-table record for chat_id {row.chat_id} at message "
-                    f"{msg_index}, offsets {start}-{end} (span {span!r}); the "
-                    f"table is stale or was written for another split")
-            scores.append(index[key])
-    return np.asarray(scores, dtype=float)
-
-
-def add_encoder_score(X: pd.DataFrame, scores: np.ndarray) -> pd.DataFrame:
-    """Append the joined per-candidate column, keeping rows aligned with y."""
-    return pd.concat([X.reset_index(drop=True),
-                      pd.DataFrame({SCORE_COLUMN: np.asarray(scores, dtype=float)})],
-                     axis=1)
+    try:
+        return align_external_scores(batch, table.itertuples(), column,
+                                     source="score-table")
+    except MissingScoreError as exc:
+        raise MissingScoreError(str(exc)) from exc
 
 
 _VALUE_FLAGS = (BERT_SCORES_FLAG, BERT_VAL_SCORES_FLAG, BERT_MODEL_FLAG,
@@ -663,11 +302,11 @@ def _pkg_version(name: str):
         return None
 
 
-def save_artifact_bundle(out_dir: str, *, model, context_model: dict,
-                         dialog_model: dict, priors: dict, style_pref: dict,
-                         vocab: list, feature_names: list, threshold: float,
+def save_artifact_bundle(out_dir: str, *, model, feature_state: dict,
+                         style_pref: dict, feature_names: list,
+                         active_blocks: list, threshold: float,
                          encoder_name: str, encoder_model_path: str) -> dict:
-    """Write a self-contained prediction bundle atomically.
+    """Write a self-contained v2 prediction bundle atomically.
 
     All inputs are validated before the target directory is touched, so a
     missing or invalid input cannot leave a partial bundle behind.
@@ -680,30 +319,39 @@ def save_artifact_bundle(out_dir: str, *, model, context_model: dict,
     if not os.path.isfile(encoder_model_path):
         raise FileNotFoundError(
             f"encoder checkpoint not found at {encoder_model_path}")
-    expected = list(FEATURES) + list(STAGE2_FEATURES) + [SCORE_COLUMN]
+    if not isinstance(feature_state, dict) or set(feature_state) != {
+            "vocab", "priors", "providers"}:
+        raise ValueError("feature_state must hold exactly vocab, priors, providers")
+    vocab = feature_state["vocab"]
+    if not isinstance(vocab, list) or not vocab:
+        raise ValueError("candidate vocabulary must be a non-empty list")
+    if not isinstance(feature_state["priors"], dict):
+        raise ValueError("feature_state['priors'] must be a mapping")
+    expected = active_columns(active_blocks)
     if list(feature_names) != expected:
         raise ValueError(
             f"feature order mismatch: expected {expected}, got {list(feature_names)}")
+    validate_provider_states(active_blocks, feature_state["providers"])
     threshold = float(threshold)
     if not math.isfinite(threshold):
         raise ValueError(f"threshold must be finite, got {threshold!r}")
-    if not isinstance(vocab, list) or not vocab:
-        raise ValueError("candidate vocabulary must be a non-empty list")
 
     bundle = {
         "gbm": model,
-        "context_model": context_model,
-        "dialog_model": dialog_model,
-        "priors": priors,
-        "style_pref": style_pref,
-        "vocab": list(vocab),
         "feature_names": list(feature_names),
         "threshold": threshold,
+        "feature_state": {
+            "vocab": list(vocab),
+            "priors": feature_state["priors"],
+            "providers": feature_state["providers"],
+        },
+        "style_pref": style_pref,
     }
     manifest = {
         "schema_version": BUNDLE_SCHEMA,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "feature_names": list(feature_names),
+        "blocks": block_manifest(active_blocks),
         "threshold": threshold,
         "encoder": {"name": encoder_name, "model_file": BUNDLE_ENCODER},
         "vocabulary": list(vocab),
@@ -736,30 +384,6 @@ def save_artifact_bundle(out_dir: str, *, model, context_model: dict,
         shutil.rmtree(tmp, ignore_errors=True)
         raise
     return manifest
-
-
-# ------------------------------------------------------------ lexical frames
-
-def _any_word(window: str, words: list) -> int:
-    return int(any(w in window for w in words))
-
-
-def frame_features(msg_text: str, s: int, e: int) -> dict:
-    """Local lexical-frame flags over a +/- CONTEXT_CHARS window (task 2.2)."""
-    lo = max(0, s - CONTEXT_CHARS)
-    hi = min(len(msg_text), e + CONTEXT_CHARS)
-    left = msg_text[lo:s].lower()
-    right = msg_text[e:hi].lower()
-    window = (left + " " + right).strip()
-    return {
-        "offer_frame": int(_any_word(window, OFFER_WORDS) or bool(OFFER_PREP.search(window))),
-        "quantity_trap": _any_word(window, QUANTITY_WORDS),
-        "excl_discount": _any_word(window, EXCL_DISCOUNT),
-        "excl_delivery": _any_word(window, EXCL_DELIVERY),
-        "excl_tradein": _any_word(window, EXCL_TRADEIN),
-        "interrogative": int("?" in msg_text or "؟" in msg_text),
-    }
-
 
 # --------------------------------------------------------- mlflow tracking
 
@@ -910,352 +534,6 @@ def _run_log_text(thr: float, oof_f1s: dict, oof_macro: float,
     if val_label_macro is not None:
         lines.append(f"val label-average macro-F1 (diagnostic): {val_label_macro:.4f}")
     return "\n".join(lines)
-
-
-# ---------------------------------------------------- deal-closure signals
-
-# Which turn's question mark counts for value_in_question. The change's open
-# question (candidate's own turn only vs. also the preceding seller turn) is
-# settled by the OOF train run; "own" is the shipped default.
-QUESTION_SCOPE = "own"
-
-
-def _is_terminator(text: str, i: int) -> bool:
-    """A newline, or . ! ? that is not a decimal point: a dot only separates
-    clauses when it is followed by a space, an uppercase-free gap or the end of
-    the message, so '380.000' and '17.30' stay inside one clause."""
-    c = text[i]
-    if c == "\n":
-        return True
-    if c in ".!?":
-        nxt = text[i + 1] if i + 1 < len(text) else ""
-        return not (c == "." and nxt.isdigit())
-    return False
-
-
-def _clause(text: str, s: int, e: int) -> str:
-    """The clause holding the span: the text from the previous sentence
-    terminator up to and including the next one, so the span keeps its own
-    question mark."""
-    lo = 0
-    for i in range(s - 1, -1, -1):
-        if _is_terminator(text, i):
-            lo = i + 1
-            break
-    hi = len(text)
-    for i in range(e, len(text)):
-        if _is_terminator(text, i):
-            hi = i + 1
-            break
-    return text[lo:hi]
-
-
-def _preceding_seller_text(msgs: list, texts: list, mi: int) -> str:
-    """Text of the nearest seller message before msg index mi ('' if none)."""
-    for j in range(mi - 1, -1, -1):
-        if msgs[j].get("side") is True:
-            return texts[j]
-    return ""
-
-
-def value_in_question(msgs: list, texts: list, mi: int, s: int, e: int) -> int:
-    """1 when the candidate value sits in a question-framed clause (the
-    price-shopping signature); QUESTION_SCOPE decides whose turn counts."""
-    clause = _clause(texts[mi], s, e).lower()
-    own = int("?" in clause or "\uff1f" in clause)
-    if QUESTION_SCOPE == "own":
-        return own
-    seller = int("?" in _preceding_seller_text(msgs, texts, mi).lower())
-    return seller if QUESTION_SCOPE == "seller" else own | seller
-
-
-def dimension_adjacent(text: str, s: int, e: int) -> int:
-    """1 when the span is flanked by a dimension pattern ('120х90') inside a
-    +/-6-char window or by a measure unit glued right after it ('35 кг')."""
-    if DIM_SEPARATOR.search(text[max(0, s - 6): min(len(text), e + 6)]):
-        return 1
-    right = text[e:e + 4].lower()
-    for unit in MEASURE_UNITS:
-        if right.startswith(unit):
-            rest = right[len(unit):]
-            if not rest or not rest[0].isalpha():
-                return 1
-    return 0
-
-
-def _is_clock_like(span: str) -> bool:
-    """True for 'H:MM'/'H.MM'/'HH MM' with a plausible hour and minutes; this
-    keeps plain prices like '2 700' out of the time-slot family."""
-    m = TIME_SPAN.match(span.strip())
-    if not m:
-        return False
-    return int(m.group(1)) <= 24 and int(m.group(3)) <= 59
-
-
-def time_slot(text: str, s: int, e: int) -> int:
-    """1 when the span is itself a clock pattern ('17:30', '17 30') or is a
-    1-2 digit number immediately followed by ':MM'."""
-    span = text[s:e]
-    if _is_clock_like(span):
-        return 1
-    colon_adjacent = bool(COLON_TIME.match(text[e:e + 3])) and \
-        bool(re.fullmatch(r"\d{1,2}", span.strip()))
-    return int(colon_adjacent)
-
-
-def model_number(text: str, s: int, e: int) -> int:
-    """1 when a Latin letter is glued to the span ('a315') or ends the word
-    just before it ('acer a315'): device-model fragments, not prices."""
-    return int(bool(LATIN_PRECEDES.search(text[max(0, s - 12):s])))
-
-
-def _seller_numeric_values(text: str) -> set:
-    """Normalized values of every digit run in a seller message."""
-    vals = set()
-    for m in cr.RUN.finditer(text):
-        v, is_phone, _, _ = normalize_value(m.group(0).strip())
-        if v is not None and not is_phone:
-            vals.add(v)
-    return vals
-
-
-def _value_matches(a: float, b: float) -> bool:
-    return a == b or abs(a - b) <= 1e-6 * max(abs(a), abs(b), 1.0)
-
-
-ACCEPT_PATTERNS = tuple(
-    re.compile(r"(?<![\w])" + re.escape(w) + (r"(?![\w])" if len(w) <= 3 else ""))
-    for w in ACCEPT_WORDS)
-
-
-def _has_accept(text_low: str) -> bool:
-    """True when a message carries an acceptance word (word-aware match:
-    bare substring matching would read the 'ок' inside 'покупала' as
-    agreement)."""
-    return any(p.search(text_low) for p in ACCEPT_PATTERNS)
-
-
-def _accept_after(msgs: list, texts: list, i: int) -> int:
-    """1 when any later message carries an acceptance word (a deal-closure
-    signal: the seller's quote was acknowledged)."""
-    for j in range(i + 1, len(msgs)):
-        if _has_accept(texts[j].lower()):
-            return 1
-    return 0
-
-
-def dialog_deal_structure(msgs: list, texts: list) -> tuple:
-    """Dialog-level negotiation state shared by one dialog's candidates.
-
-    Returns (no_buyer_ack, hesitation_at_end, accept_suffix): no_buyer_ack is 1
-    when the last seller message carrying a number was never acknowledged by a
-    later buyer message; hesitation_at_end is 1 when the last buyer message
-    carries a hesitation marker; accept_suffix[i] is 1 when some message after
-    msg index i carries an acceptance word.
-    """
-    buyer_idx = [j for j, m in enumerate(msgs) if m.get("side") is not True]
-    last_buyer = texts[buyer_idx[-1]].lower() if buyer_idx else ""
-    hesitation = int(any(w in last_buyer for w in HESITATION_WORDS))
-    # (hesitation markers are long enough that a plain substring test is safe)
-
-    last_quote = -1
-    for j, m in enumerate(msgs):
-        if m.get("side") is True and _seller_numeric_values(texts[j]):
-            last_quote = j
-    no_ack = int(last_quote >= 0 and not _accept_after(msgs, texts, last_quote))
-    accept_suffix = [_accept_after(msgs, texts, i) for i in range(len(msgs))]
-
-    return no_ack, hesitation, accept_suffix
-
-
-def dialog_features(msgs: list, cands: list, prior: float,
-                    word_pattern=None) -> list:
-    """Feature dicts for one dialog's candidates (tasks 2.3 + 2.4).
-
-    cands: list of (span, msg_index, span_start, span_end) from
-    cr.dialog_candidates_pos. Dialog-level structure (seller echo/reaction,
-    within-dialog rank, scale context) is computed once and shared.
-    """
-    n_msgs = len(msgs)
-    texts = [(m.get("text", "") or "") for m in msgs]
-
-    # normalized values of all candidates (for rank / scale context)
-    cand_vals = []
-    for span, mi, s, e in cands:
-        after = texts[mi][e:e + 12] if mi < n_msgs else ""
-        v, is_phone, _, _ = normalize_value(span, after)
-        cand_vals.append(None if is_phone else v)
-
-    numeric_vals = [v for v in cand_vals if v is not None]
-    dialog_max = max(numeric_vals) if numeric_vals else None
-
-    # prior gap uses the vertical median (train-mined) when available
-    def prior_gap(v):
-        if v is None or not prior or prior <= 0:
-            return np.nan
-        return math.log10(v) - math.log10(prior)
-
-    no_buyer_ack, hesitation, accept_suffix = dialog_deal_structure(msgs, texts)
-
-    feats = []
-    for idx, (span, mi, s, e) in enumerate(cands):
-        text = texts[mi]
-        after = text[e:e + 12]
-        v, is_phone, is_word, has_mult = normalize_value(span, after)
-
-        # seller echo: verbatim span or normalized value in an EARLIER
-        # seller message (Services third-party-retelling failure mode)
-        echo = 0
-        span_low = span.strip().lower()
-        for j in range(mi):
-            if msgs[j].get("side") is not True:
-                continue
-            stext = texts[j]
-            if span_low and span_low in stext.lower():
-                echo = 1
-                break
-            if v is not None and any(
-                _value_matches(v, sv) for sv in _seller_numeric_values(stext)
-            ):
-                echo = 1
-                break
-
-        # seller reaction in the next turn(s) after this buyer message
-        reject = accept = counter = 0
-        seen = 0
-        buyer_vals = _buyer_digit_values(texts[mi])
-        for j in range(mi + 1, min(n_msgs, mi + 1 + NEXT_TURN_MSGS)):
-            if msgs[j].get("side") is not True:
-                continue
-            stext = (texts[j] or "").lower()
-            if any(w in stext for w in REJECT_WORDS):
-                reject = 1
-            if any(w in stext for w in ACCEPT_WORDS):
-                accept = 1
-            for sv in _seller_numeric_values(texts[j]):
-                if not any(_value_matches(sv, bv) for bv in buyer_vals):
-                    counter = 1
-            seen += 1
-            if seen >= NEXT_TURN_MSGS:
-                break
-
-        # within-dialog value rank (0 = smallest; NaN value -> 0.5 neutral)
-        if v is None:
-            rank_frac = 0.5
-            is_max = 0
-        else:
-            others = [x for k, x in enumerate(cand_vals) if k != idx and x is not None]
-            below = sum(1 for x in others if x < v)
-            rank_frac = below / len(others) if others else 0.5
-            is_max = int(dialog_max is not None and _value_matches(v, dialog_max))
-
-        # scale context: gap to the dialog's largest candidate number, so a
-        # bare '62' in a 60000-frame dialog is not dismissed
-        if v is None or dialog_max is None or dialog_max <= 0 or v <= 0:
-            scale_gap = np.nan
-        else:
-            scale_gap = math.log10(v) - math.log10(dialog_max)
-
-        n_digits = len(re.sub(r"\D", "", span))
-        feats.append({
-            "value_log10": math.log10(v) if v else np.nan,
-            "log_gap_prior": prior_gap(v),
-            "in_prior_range": int(
-                v is not None and prior and prior > 0 and 0.1 * prior <= v <= 10 * prior
-            ),
-            "is_phone": int(is_phone),
-            "is_word_only": int(is_word),
-            "has_mult": int(has_mult),
-            "roundness": roundness(v),
-            "n_digits": n_digits,
-            **frame_features(text, s, e),
-            "seller_echo": echo,
-            "seller_reject": reject,
-            "seller_accept": accept,
-            "seller_counter": counter,
-            "value_rank_frac": rank_frac,
-            "is_dialog_max": is_max,
-            "log_scale_gap": scale_gap,
-            "msg_pos_frac": mi / (n_msgs - 1) if n_msgs > 1 else 0.0,
-            # deal-closure group (classifier-deal-closure design decision 1):
-            # features only, never a gate or a second threshold
-            "value_in_question": value_in_question(msgs, texts, mi, s, e),
-            "dimension_adjacent": dimension_adjacent(text, s, e),
-            "time_slot": time_slot(text, s, e),
-            "model_number": model_number(text, s, e),
-            "no_buyer_ack": no_buyer_ack,
-            "ends_in_hesitation": int(hesitation and not accept_suffix[mi]),
-            "third_party_quote": int(any(w in text.lower() for w in RETOLD_WORDS)),
-            # cross-candidate group (classifier-cross-candidate-features):
-            # label-free, computed from the candidate list and span text only
-            "is_last_price_turn": int(
-                not any(x is not None for x in cand_vals[idx + 1:])
-            ),
-            "surface_len": len(span),
-        })
-    return feats
-
-
-def _buyer_digit_values(text: str) -> list:
-    vals = []
-    for m in cr.RUN.finditer(text):
-        v, is_phone, _, _ = normalize_value(m.group(0).strip())
-        if v is not None and not is_phone:
-            vals.append(v)
-    return vals
-
-
-# ------------------------------------------------------- dataset assembly
-
-def build_dataset(df: pd.DataFrame, word_pattern, tail_pattern, priors: dict):
-    """Rectangular per-candidate feature matrix + labels for one split.
-
-    Label: candidate text equals the dialog target verbatim; every candidate
-    of a NONE dialog is negative. Rows are contiguous per dialog, in dialog
-    order. Returns (X DataFrame, y array, chat_ids, spans).
-    """
-    X, y, chats, spans = [], [], [], []
-    for row in df.itertuples():
-        target = str(row.target).strip()
-        cands = cr.dialog_candidates_pos(row.msgs, word_pattern, tail_pattern)
-        prior = priors.get(row.vertical)
-        feats = dialog_features(row.msgs, cands, prior, word_pattern)
-        for (span, _, _, _), f in zip(cands, feats):
-            X.append(f)
-            y.append(int(span.strip() == target) if target != NONE else 0)
-            chats.append(row.chat_id)
-            spans.append(span)
-    return pd.DataFrame(X, columns=FEATURES), np.array(y), chats, spans
-
-
-def build_contexts(df: pd.DataFrame, word_pattern, tail_pattern):
-    """TF-IDF inputs for one split, row-aligned with build_dataset: a flat
-    per-candidate context list in the same iteration order, one concatenated
-    dialog text per dialog row, and the per-dialog candidate counts.
-    Returns (contexts, dialog_texts, dialog_sizes)."""
-    contexts, dialog_texts, dialog_sizes = [], [], []
-    for row in df.itertuples():
-        cands = cr.dialog_candidates_pos(row.msgs, word_pattern, tail_pattern)
-        for span, mi, s, e in cands:
-            text = row.msgs[mi].get("text", "") or ""
-            contexts.append(candidate_context(text, s, e))
-        dialog_texts.append(dialog_text(row.msgs))
-        dialog_sizes.append(len(cands))
-    return contexts, dialog_texts, dialog_sizes
-
-
-def group_runs(chats: list, scores: list, spans: list) -> dict:
-    """chat_id -> [(score, span), ...] exploiting build_dataset's
-    contiguous-per-dialog row order."""
-    out: dict = {}
-    start = 0
-    for i in range(1, len(chats) + 1):
-        if i == len(chats) or chats[i] != chats[start]:
-            out[chats[start]] = [(float(scores[j]), spans[j])
-                                 for j in range(start, i)]
-            start = i
-    return out
-
 
 # ------------------------------------------------------------ metric & loop
 
@@ -1429,225 +707,14 @@ def threshold_search(dialog_scores: dict, gold: dict, verticals: dict) -> tuple:
             best_thr, best_f1 = thr, macro
     return best_thr, best_f1
 
-
-# ------------------------------------------------------------------- entry
-
 def selfcheck(include_val_recall: bool = True) -> None:
-    """Spot checks for tasks 2.1, 2.2, 2.3 and 2.4."""
+    """Feature, metric, reconciliation, CLI, and bundle contract checks."""
     print("== selfcheck ==")
-    # task 2.1: numeric normalization
-    checks = [
-        ("2 700", 2700.0, ""),
-        ("12,5", 12.5, ""),
-        ("1000 руб.", 1000.0, " сегодня"),
-        ("20к", 20_000.0, ""),
-        ("1.5 млн.", 1_500_000.0, ""),
-        ("700.000", 700_000.0, ""),
-        ("1.430.000", 1_430_000.0, ""),
-        ("300 тыс", 300_000.0, " руб"),
-        ("300тыс.", 300_000.0, ""),
-        ("25000р", 25_000.0, ""),
-        ("50т.р", 50_000.0, ""),
-    ]
-    for span, expected, after in checks:
-        v, phone, _, _ = normalize_value(span, after)
-        ok = v is not None and abs(v - expected) < 1e-6
-        print(f"  normalize_value({span!r}, {after!r}) -> {v}  {'OK' if ok else 'FAIL'}")
-        assert ok, f"numeric spot check failed for {span!r}"
-    v, phone, _, _ = normalize_value("89261234567")
-    print(f"  normalize_value('89261234567') -> phone={phone}  {'OK' if phone else 'FAIL'}")
-    assert phone and v is None, "phone guard must flag 7+ digit 8/7/+ runs"
-    v, _, word, _ = normalize_value("полтинник")
-    assert v is None and word, "word-only spans must yield no numeric value"
-
-    # task 2.2: lexical frames on real misses.csv excerpts and priced targets
-    misses = pd.read_csv("misses.csv")
-    frame_cases = [
-        ("можете сделать скидку? отдам за 500", "excl_discount"),
-        ("телефон за 7000₽ с доставкой", "excl_delivery"),
-        ("1000 шт. не price", "quantity_trap"),
-        ("готов отдать за 3000", "offer_frame"),
-    ]
-    for text, flag in frame_cases:
-        m = re.search(r"\d[\d\s.,]*\d|\d", text)
-        assert m, f"no digit run in frame case {text!r}"
-        got = frame_features(text, m.start(), m.end())
-        print(f"  frame {flag} on {text!r} -> {got[flag]}  {'OK' if got[flag] else 'FAIL'}")
-        assert got[flag], f"frame {flag} did not fire on {text!r}"
-    # representative misses.csv excerpts: each taxonomy pattern must fire
-    # its frame on at least one real miss excerpt's digit span
-    miss_frame_cases = [
-        ("скидк", "excl_discount"),
-        ("доставк|сдэк|пересыл", "excl_delivery"),
-        ("шт", "quantity_trap"),
-        (r"\?", "interrogative"),
-    ]
-    for pat, flag in miss_frame_cases:
-        hits = misses[misses.excerpt.str.contains(pat, na=False, regex=True)]
-        checked = 0
-        for ex in hits.excerpt:
-            for m in re.finditer(r"\d[\d\s.,]*\d|\d", ex):
-                if frame_features(ex, m.start(), m.end())[flag]:
-                    checked += 1
-                    break
-        print(f"  misses.csv {flag} via {pat!r}: {checked}/{len(hits)} excerpts fire")
-        assert checked > 0, f"no misses.csv excerpt fires {flag} for {pat!r}"
-
-    # task 2.3: vertical priors mined from train only. design.md expected
-    # 'Realty in the millions, Goods in the hundreds', but the verified train
-    # medians are: Realty 23k (bimodal - rent band ~15-30k, sale band >= 1M
-    # from p75 on) and Goods 2k. The assertions check the verified profile:
-    # Realty clearly above Goods and Goods below the 1e5 magnitude band.
+    feat.selfcheck()
     train = cr.load_split("train")
-    priors = mine_vertical_priors(train)
-    wp = cr.build_word_pattern(cr.mine_word_vocab(train))
-    tp = cr.build_tail_pattern(cr.mine_word_vocab(train))
-    print(f"  vertical priors (train-only medians): "
-          + ", ".join(f"{v}={p:,.0f}" if p else f"{v}=n/a" for v, p in priors.items()))
-    assert priors["Realty"] and priors["Realty"] > priors["Goods"] >= 0, \
-        "Realty median must sit above the Goods median"
-    assert priors["Realty"] >= 1e4, "Realty rent band must be at least tens of thousands"
-    assert priors["Goods"] < 1e5, "Goods median must stay below the 1e5 band"
-
-    # priced targets: the numeric ones must mostly normalize (frames were
-    # spot-checked on misses.csv excerpts above; this covers priced targets)
-    priced = train.loc[train.target != "NONE", "target"].astype(str).str.strip()
-    numeric = [t for t in priced if re.search(r"\d", t)]
-    parsed = sum(1 for t in numeric if normalize_value(t)[0] is not None)
-    print(f"  priced numeric targets parseable: {parsed}/{len(numeric)}")
-    assert parsed / len(numeric) > 0.9, "too many priced targets unparseable"
-
-    # deal-closure columns extend FEATURES and the matrix keeps one row per
-    # candidate, aligned with y / chats / spans
-    assert len(FEATURES) == 31, f"FEATURES should be 31 columns (22 base + 7 deal-closure + 2 cross-candidate), got {len(FEATURES)}"
-    assert FEATURES[22:29] == DEAL_FEATURES, "the 7 deal-closure names must stay in place"
-    assert FEATURES[-2:] == CROSS_CANDIDATE_FEATURES, "the two cross-candidate names must be appended"
-    assert len(FEATURES) + len(STAGE2_FEATURES) == 33, "33 matrix columns without the encoder"
-    assert len(FEATURES) + len(STAGE2_FEATURES) + 1 == 34, "34 matrix columns with the encoder"
-    print(f"  FEATURES = {len(FEATURES)} columns (33 without encoder, 34 with)  OK")
-    sub = train.head(20)
-    X_sub, _, chats_sub, spans_sub = build_dataset(sub, wp, tp, priors)
-    assert list(X_sub.columns) == FEATURES, "feature column order must follow FEATURES"
-    n_cand_sub = sum(len(cr.dialog_candidates_pos(row.msgs, wp, tp))
-                     for row in sub.itertuples())
-    assert len(X_sub) == n_cand_sub == len(chats_sub) == len(spans_sub)
-    print(f"  FEATURES = {len(FEATURES)} columns, {len(X_sub)} candidate rows on "
-          f"{len(sub)} dialogs  OK")
-
-    # classifier-cross-candidate-features task 2.1: the last-price-turn flag
-    # clears on an earlier candidate when a later candidate carries a number.
-    last_dlg = [
-        {"side": False, "text": "За 5000 заберу"},
-        {"side": True, "text": "Хорошо"},
-        {"side": False, "text": "А если 2 штуки?"},
-    ]
-    last_cands = cr.dialog_candidates_pos(last_dlg, wp, tp)
-    last_feats = dialog_features(last_dlg, last_cands, priors["Goods"])
-    flags = [f["is_last_price_turn"] for f in last_feats]
-    print(f"  cross-candidate last-turn on {[c[0] for c in last_cands]} -> {flags}")
-    assert len(last_cands) >= 2, "last-turn fixture needs at least two candidates"
-    assert flags[0] == 0, "an earlier candidate with a later number must be 0"
-    assert flags[-1] == 1, "the final numeric candidate must be 1"
-
-    # task 2.2: surface_len is the verbatim span length.
-    surface_dlg = [{"side": False, "text": "За 12,5к заберу"}]
-    surface_feats = dialog_features(surface_dlg, [("12,5к", 0, 2, 7)], priors["Goods"])
-    longer_feats = dialog_features(surface_dlg, [("12,5кк", 0, 2, 8)], priors["Goods"])
-    print(f"  cross-candidate surface_len 5/6 -> "
-          f"{surface_feats[0]['surface_len']}/{longer_feats[0]['surface_len']}")
-    assert surface_feats[0]["surface_len"] == 5, "12,5к must be 5 characters"
-    assert longer_feats[0]["surface_len"] == 6, "one appended character must add one"
-
-    # task 2.4: the two features read no target. The same dialog with a price
-    # target and with NONE must produce identical feature rows.
-    freedom_dlg = [{"side": False, "text": "5000"}]
-    freedom_df = pd.DataFrame([
-        {"chat_id": "fixture-price", "vertical": "Goods", "msgs": freedom_dlg,
-         "target": "5000"},
-        {"chat_id": "fixture-none", "vertical": "Goods", "msgs": freedom_dlg,
-         "target": "NONE"},
-    ])
-    Xf, yf, _, _ = build_dataset(freedom_df, wp, tp, priors)
-    nf = len(cr.dialog_candidates_pos(freedom_dlg, wp, tp))
-    assert nf > 0, "label-freedom fixture needs a candidate"
-    pd.testing.assert_frame_equal(
-        Xf.iloc[:nf].reset_index(drop=True), Xf.iloc[nf:].reset_index(drop=True))
-    assert int(yf[:nf].sum()) >= 1, "the priced copy must keep its positive candidate"
-    assert int(yf[nf:].sum()) == 0, "the NONE copy has no positive candidate"
-    print(f"  cross-candidate features are label-free on {nf} candidate(s)  OK")
-
-    # task 1.1: deal-closure extractors. The dimension / time-slot / model
-    # fragments are the Services false-price excerpts from the autopsy dump;
-    # the interrogative cases come from the autopsy dialogs quoted below.
-    deal_cases = [
-        ("Габариты 120х90 см подойдёт?", "dimension_adjacent"),
-        ("Запишу вас на 17 30", "time_slot"),
-        ("Записываю вас на 17:30", "time_slot"),
-        ("У меня acer a315, сколько?", "model_number"),
-        ("А за 2500 отдадите?", "value_in_question"),
-    ]
-    for text, flag in deal_cases:
-        m = re.search(r"\d[\d\s.,]*\d|\d", text)
-        assert m, f"no digit run in deal-closure case {text!r}"
-        got = {"value_in_question": value_in_question([], [text], 0, m.start(), m.end()),
-               "dimension_adjacent": dimension_adjacent(text, m.start(), m.end()),
-               "time_slot": time_slot(text, m.start(), m.end()),
-               "model_number": model_number(text, m.start(), m.end())}
-        print(f"  deal-closure {flag} on {text!r} -> {got[flag]}  "
-              f"{'OK' if got[flag] else 'FAIL'}")
-        assert got[flag], f"{flag} did not fire on {text!r}"
-    # plain price turns fire none of the span-local extractors, and a value in
-    # a declarative clause does not inherit a '?' from another clause
-    for text in ("Отдам за 5000, торг уместен", "Цена 5000. Скинете?"):
-        m = re.search(r"\d[\d\s.,]*\d|\d", text)
-        got = {"value_in_question": value_in_question([], [text], 0, m.start(), m.end()),
-               "dimension_adjacent": dimension_adjacent(text, m.start(), m.end()),
-               "time_slot": time_slot(text, m.start(), m.end()),
-               "model_number": model_number(text, m.start(), m.end())}
-        print(f"  deal-closure stays quiet on {text!r} -> {got}")
-        assert not any(got.values()), f"deal-closure fired on a plain price turn {text!r}"
-
-    # task 1.2: dialog-structure extractors, on abbreviated fixtures of the
-    # autopsy dialogs 27319964664 / 17437037638 / 41765141110 (all NONE)
-    dlg_quoted = [   # 17437037638: seller quoted 13000, buyer said 'подумаю'
-        {"side": False, "text": "Сколько будет стоить выкопать яму под три кольца?"},
-        {"side": True, "text": "Здравствуйте. Какой диаметр колец?"},
-        {"side": False, "text": "Внутренний 1,5"},
-        {"side": True, "text": "13000"},
-        {"side": False, "text": "Хорошо я подумаю"},
-    ]
-    dlg_retold = [   # 27319964664: quoted on Ozon, buyer left without a deal
-        {"side": False, "text": "Здравствуйте! Вам не нужен пластик прозрачный pc?"},
-        {"side": True, "text": "Фото посмотрел у вас в объявлений. НА Озоне 3 тыс руб новый"},
-        {"side": False, "text": "Он новый, вскрыта упаковка. Покупала за 3800"},
-        {"side": False, "text": "Отдам за 2500"},
-        {"side": True, "text": "Я подумаю, завтра напомните. Спасибо"},
-        {"side": False, "text": "Здравствуйте, извините, уже забрали, спасибо."},
-    ]
-    dlg_third = [    # 41765141110: 'я за 900 нашёл уже' (somebody else's price)
-        {"side": True, "text": "Данную модель могу напечатать за 2500 своим пластиком"},
-        {"side": False, "text": "Жесть, я за 900 нашёл уже"},
-        {"side": True, "text": "Есть такой вариант например 650 рублей будет стоить"},
-        {"side": False, "text": "Да не, там просто тип такую же продаёт"},
-    ]
-    dlg_closed = [   # the buyer accepts: every deal-closure flag stays 0
-        {"side": True, "text": "Здравствуйте, цена 5000"},
-        {"side": False, "text": "Хорошо, беру за 5000"},
-    ]
-    for dlg, expect in ((dlg_quoted, {"no_buyer_ack": 1, "ends_in_hesitation": 1}),
-                        (dlg_retold, {"no_buyer_ack": 1, "ends_in_hesitation": 1}),
-                        (dlg_third, {"no_buyer_ack": 1, "third_party_quote": 1})):
-        texts_d = [m["text"] for m in dlg]
-        feats_d = dialog_features(dlg, cr.dialog_candidates_pos(dlg, wp, tp),
-                                 priors["Services"], wp)
-        fired = {k: max(f[k] for f in feats_d) for k in expect}
-        print(f"  deal structure {expect} -> {fired} over {len(feats_d)} candidates")
-        assert fired == expect, f"deal-structure flags wrong for dialog excerpt {expect}"
-    closed_feats = dialog_features(dlg_closed, cr.dialog_candidates_pos(dlg_closed, wp, tp),
-                                   priors["Goods"], wp)
-    assert closed_feats and not any(closed_feats[0][f] for f in DEAL_FEATURES), \
-        "deal-closure flags must stay 0 on a dialog where the buyer accepts"
-    print(f"  deal-closure stays 0 on the accepted dialog  OK")
+    vocab = cr.mine_word_vocab(train)
+    wp = cr.build_word_pattern(vocab)
+    tp = cr.build_tail_pattern(vocab)
 
     # task 2.1: surface-style preference mined from train targets only. The
     # mined direction (probed before writing these assertions): plain digit
@@ -1690,101 +757,26 @@ def selfcheck(include_val_recall: bool = True) -> None:
     assert normalize_value("тысяч 5")[0] is None, \
         "reversed word-number order does not normalize, so it cannot reconcile"
 
-    # task 2.4: seller echo fires when the seller states the number first
-    msgs = [
-        {"side": True, "text": "продам за 13000, торга нет"},
-        {"side": False, "text": "за 13000 отдадите? да ок"},
-    ]
-    cands = cr.dialog_candidates_pos(msgs, wp, tp)
-    feats = dialog_features(msgs, cands, priors["Goods"], wp)
-    echo_feats = [f for f in feats if f["seller_echo"] == 1]
-    print(f"  seller echo on synthetic dialog -> {len(echo_feats)}/{len(cands)} candidates")
-    assert echo_feats, "seller echo must fire when the seller states the number first"
-
-    # task 3.2 (tfidf-stage2): context window slicing
-    text = "аб" * 300
-    ctx = candidate_context(text, 295, 300)
-    assert ctx == text[295 - CONTEXT_WINDOW: 300 + CONTEXT_WINDOW], "window slicing"
-    assert candidate_context("12345", 1, 3) == "12345", "window must clamp at edges"
-
-    # task 3.2 (tfidf-stage2): build_contexts stays row-aligned with
-    # build_dataset (same dialogs, same candidate order, same counts)
-    sub = train.head(20)
-    contexts_sub, dtexts_sub, sizes_sub = build_contexts(sub, wp, tp)
-    X_sub, _, chats_sub, spans_sub = build_dataset(sub, wp, tp, priors)
-    assert len(contexts_sub) == len(X_sub) == sum(sizes_sub)
-    assert len(dtexts_sub) == len(sub)
-    assert X_sub.shape[1] == len(FEATURES)
-    # dialog prior broadcast covers every candidate row
-    priors_bcast = np.repeat(np.full(len(sub), 0.5), sizes_sub)
-    assert len(priors_bcast) == len(X_sub)
-    print(f"  build_contexts aligned on {len(sub)} dialogs / {len(X_sub)} candidates  OK")
-
-    # task 3.4 (classifier-bert-span-scorer): the encoder score column joins by
-    # candidate location, refuses a missing location, and widens the matrix by
-    # exactly one column. The fixtures are two real train dialogs, a priced one
-    # whose best candidate carries a high encoder score and a NONE one whose
-    # only candidate carries a low score, plus a synthetic missing row.
-    join_dialogs = train.head(2)
-    X_join, _, chats_join, spans_join = build_dataset(join_dialogs, wp, tp, priors)
-    cands_join = [(str(row.chat_id), mi, s, e)
-                  for row in join_dialogs.itertuples()
-                  for _, mi, s, e in cr.dialog_candidates_pos(row.msgs, wp, tp)]
-    assert len(cands_join) == len(X_join), "join fixture must cover every candidate"
-    # first dialog's candidates score high, second dialog's score low: the order
-    # follows build_dataset's contiguous per-dialog row blocks
-    n_first = len(cr.dialog_candidates_pos(join_dialogs.iloc[0].msgs, wp, tp))
-    fixture_rows = []
-    for i, (cid, mi, s, e) in enumerate(cands_join):
-        fixture_rows.append({"chat_id": cid, "msg_index": mi, "span_start": s,
-                             "span_end": e, "span": spans_join[i],
-                             "score": 0.93 if i < n_first else 0.04,
-                             "fold": 0, "encoder": "fixture", "n_span_tokens": 1})
-    fixture_table = pd.DataFrame(fixture_rows)
-    joined = join_scores(join_dialogs, wp, tp, fixture_table)
-    assert len(joined) == len(X_join), "one score per candidate"
-    assert joined[:n_first].min() > 0.9 and joined[n_first:].max() < 0.1, \
-        "joined scores must follow candidate order"
-    X_with = add_encoder_score(X_join, joined)
-    assert X_with.shape[1] == X_join.shape[1] + 1
-    assert SCORE_COLUMN in X_with.columns
-    print(f"  encoder join: {len(joined)} scores over {len(join_dialogs)} dialogs, "
-          f"matrix {X_join.shape[1]} -> {X_with.shape[1]} columns, "
-          f"priced best {joined[:n_first].max():.2f} / NONE best "
-          f"{joined[n_first:].max():.2f}  OK")
-    check_val_table_encoder(fixture_table, "fixture-val.csv", "fixture")
+    # classifier encoder score-table guard fixtures
+    guard_table = pd.DataFrame([
+        {"chat_id": "c1", "msg_index": 0, "span_start": 0, "span_end": 1,
+         "score": 0.5, "fold": 0, "encoder": "fixture"}])
+    check_val_table_encoder(guard_table, "fixture-val.csv", "fixture")
     try:
         check_val_table_encoder(
-            fixture_table.assign(encoder="modernbert"), "fixture-val.csv", "fixture")
+            guard_table.assign(encoder="modernbert"), "fixture-val.csv", "fixture")
     except AssertionError as exc:
         assert "modernbert" in str(exc) and "fixture" in str(exc), str(exc)
     else:
         raise AssertionError("a val table from another encoder must be refused")
     try:
         check_val_table_encoder(
-            fixture_table.assign(encoder=None), "fixture-val.csv", "fixture")
+            guard_table.assign(encoder=None), "fixture-val.csv", "fixture")
     except AssertionError:
         pass
     else:
         raise AssertionError("a val table with missing encoder must be refused")
     print("  val score table encoder guard  OK")
-    # a dropped location stops the run and names it
-    dropped = fixture_table.drop(index=0)
-    try:
-        join_scores(join_dialogs, wp, tp, dropped)
-    except MissingScoreError as exc:
-        msg = str(exc)
-        assert str(cands_join[0][0]) in msg and str(cands_join[0][1]) in msg, \
-            "the refusal must name the chat_id and message index"
-        print(f"  encoder join refuses a missing row: {msg[:72]}...  OK")
-    else:
-        raise AssertionError("a missing score-table row must stop the run")
-    # the fold map in the table must agree with this process's grouping
-    fold_map = dialog_fold_map(list(join_dialogs.chat_id))
-    assert set(fold_map) == {str(c) for c in join_dialogs.chat_id}
-    for cid, fold in fold_map.items():
-        assert isinstance(fold, int) and 0 <= fold < FOLDS
-    print(f"  encoder join fold map covers {len(fold_map)} fixture dialogs  OK")
 
     # task 1.1 + 1.3 (classifier-official-metric): the official scorer against
     # the worked example from task.txt and the three boundary cases. Goods:
@@ -1931,8 +923,37 @@ def selfcheck(include_val_recall: bool = True) -> None:
         finally:
             os.chdir(old_cwd)
 
-    print("selfcheck OK")
+    # v2 bundle save/provider round-trip on a dummy checkpoint
+    with tempfile.TemporaryDirectory() as td:
+        ckpt = os.path.join(td, "enc.pt")
+        with open(ckpt, "wb") as fh:
+            fh.write(b"")
+        active, _ = resolve_blocks(encoder_available=True)
+        names = active_columns(active)
+        feature_state = {
+            "vocab": ["13 тысяч"],
+            "priors": {"Goods": 2000.0},
+            "providers": {
+                "context_score": {"vectorizer": {}, "classifier": {}},
+                "dialog_prior": {"vectorizer": {}, "classifier": {}},
+            },
+        }
+        bundle_dir = os.path.join(td, "bundle")
+        manifest = save_artifact_bundle(
+            bundle_dir,
+            model=types.SimpleNamespace(n_features_in_=len(names)),
+            feature_state=feature_state,
+            style_pref={}, feature_names=names, active_blocks=active,
+            threshold=0.3, encoder_name="tiny2", encoder_model_path=ckpt)
+        assert manifest["schema_version"] == BUNDLE_SCHEMA == "price-prediction-bundle-v2"
+        assert manifest["blocks"] == block_manifest(active)
+        loaded = joblib.load(os.path.join(bundle_dir, BUNDLE_CLASSIFIER))
+        assert set(loaded) == {"gbm", "feature_names", "threshold",
+                               "feature_state", "style_pref"}
+        assert loaded["feature_state"]["providers"] == feature_state["providers"]
+        print("  v2 bundle save and provider state round-trip  OK")
 
+    print("selfcheck OK")
 
 def main(train_only: bool = False) -> None:
     for bad in ("lightgbm", "xgboost", "catboost"):
@@ -1949,45 +970,29 @@ def main(train_only: bool = False) -> None:
 
     train = cr.load_split("train")
     vocab = cr.mine_word_vocab(train)
-    wp = cr.build_word_pattern(vocab)
-    tp = cr.build_tail_pattern(vocab)
-
-    # priors and the surface-style table come from train targets only;
-    # val labels never enter either step
-    priors = mine_vertical_priors(train)
+    priors = feat.mine_vertical_priors(train)
     style_pref = mine_style_preference(train)
-
-    X_train, y_train, train_chats, train_spans = build_dataset(train, wp, tp, priors)
-    print(f"\n[train] candidates={len(X_train)} positives={int(y_train.sum())} "
+    resources = FeatureResources(vocab=list(vocab), priors=priors)
+    train_batch = feat.prepare_dialogs(train, list(vocab))
+    targets = [str(row.target).strip() for row in train.itertuples()]
+    y_train = _candidate_labels(train_batch, targets)
+    y_dialog = np.array([int(t != NONE) for t in targets])
+    labels = {"candidate": y_train, "dialog": y_dialog}
+    train_chats = train_batch.candidate_chats
+    train_spans = train_batch.candidate_spans
+    print(f"\n[train] candidates={train_batch.n_candidates} positives={int(y_train.sum())} "
           f"dialogs={train.chat_id.nunique()}")
 
-    # stage-2 TF-IDF inputs, row-aligned with build_dataset (task 1.1)
-    contexts_train, dialog_texts_train, dialog_sizes = build_contexts(train, wp, tp)
-    assert len(contexts_train) == len(X_train) and sum(dialog_sizes) == len(contexts_train)
-    assert len(dialog_texts_train) == len(train)
-
-    # task 2.1: context scorer, OOF via GroupKFold(5) on chat_id (splits are
-    # shared with the GBM loop below so no chat straddles a fold boundary)
     groups = np.array([c for c in train_chats])
-    splits = list(GroupKFold(n_splits=FOLDS).split(np.arange(len(X_train)), y_train, groups))
-    ctx_oof = context_score_oof(contexts_train, y_train, splits)
-    assert ctx_oof.min() >= 0.0 and ctx_oof.max() <= 1.0
+    splits = list(GroupKFold(n_splits=FOLDS).split(
+        np.arange(train_batch.n_candidates), y_train, groups))
     for tr, te in splits:
         assert not (set(groups[tr]) & set(groups[te])), "chat leaked across folds"
 
-    # task 2.2: dialog price prior, OOF via KFold(5) over dialogs
-    y_dialog = np.array([int(str(row.target).strip() != NONE) for row in train.itertuples()])
-    dlg_oof = dialog_prior_oof(dialog_texts_train, y_dialog)
-    assert len(dlg_oof) == len(dialog_texts_train)
-    assert dlg_oof.min() >= 0.0 and dlg_oof.max() <= 1.0
-
-    # task 3.1: two extra columns on the feature matrix (OOF values)
-    X_train = add_stage2(X_train, ctx_oof, dlg_oof, dialog_sizes)
-    base_width = X_train.shape[1]
-
-    # encoder score column on the default path; --classic omits it explicitly
     score_table, scores_path, encoder_name = None, None, None
-    if not cfg["classic"]:
+    external_train = None
+    encoder_available = not cfg["classic"]
+    if encoder_available:
         scores_path = cfg["scores_path"]
         encoder_name = cfg["encoder_name"]
         score_table = load_score_table(scores_path)
@@ -1995,14 +1000,7 @@ def main(train_only: bool = False) -> None:
             raise AssertionError(
                 f"score table {scores_path} mixes encoders "
                 f"{sorted(score_table.encoder.unique())}")
-        # task 3.3: the table must cover the candidates this process generates,
-        # and its per-candidate fold must match the fold this process assigns the
-        # candidate's dialog to. A dialog with no generated candidate has no
-        # table row, which is expected; only a carried row with a divergent fold
-        # is a real contradiction. Key both maps as strings so int64 vs str
-        # chat ids cannot masquerade as a mismatch.
         mine_folds = {str(k): v for k, v in dialog_fold_map(train.chat_id).items()}
-        table_folds = {}
         for r in score_table.itertuples():
             key = str(r.chat_id)
             if key in mine_folds and mine_folds[key] != int(r.fold):
@@ -2013,18 +1011,21 @@ def main(train_only: bool = False) -> None:
         unscored = sorted(c for c in mine_folds if c not in scored_chats)
         print(f"[train] score table carries {len(scored_chats)} train dialogs; "
               f"{len(unscored)} generated no candidate so no table row")
-        # the join itself must find a score for every candidate this process builds
-        joined = join_scores(train, wp, tp, score_table)
-        assert len(joined) == len(X_train), ("score table row count must equal the "
-                                             "candidate count the classifier builds")
-        X_train = add_encoder_score(X_train, joined)
+        joined = join_scores(train_batch, score_table)
+        assert len(joined) == train_batch.n_candidates, (
+            "score table row count must equal the candidate count the classifier builds")
+        external_train = {SCORE_COLUMN: joined}
         print(f"[train] joined {len(score_table)} encoder scores "
               f"({encoder_name}) from {scores_path}")
-    assert X_train.shape[1] == base_width + (1 if score_table is not None else 0)
+
+    X_train, active_blocks, skipped_blocks = feat.build_oof_matrix(
+        train_batch, resources, labels, splits,
+        encoder_available=encoder_available,
+        external_scores=external_train)
+    assert len(X_train) == train_batch.n_candidates
     print(f"[train] feature matrix = {X_train.shape[1]} columns; "
           f"encoder_score = {encoder_name or 'none'}")
 
-    # task 3.1: GroupKFold(5) by chat_id -> OOF scores on the augmented matrix
     oof = np.zeros(len(X_train))
     for k, (tr, te) in enumerate(splits):
         assert not (set(groups[tr]) & set(groups[te])), "chat leaked across folds"
@@ -2036,18 +1037,11 @@ def main(train_only: bool = False) -> None:
     print(f"[train] OOF scores in [{oof.min():.4f}, {oof.max():.4f}] "
           f"({len(set(groups))} groups, no fold overlap)")
 
-    # (dialog-level structures used by thresholding and both evaluation paths)
     gold = {row.chat_id: str(row.target).strip() for row in train.itertuples()}
     verticals = {row.chat_id: row.vertical for row in train.itertuples()}
-    # group OOF candidate scores into per-dialog score lists (dialogs with no
-    # candidates get an empty list, so every gold row still resolves to NONE)
     dialog_scores = {c: [] for c in gold}
     dialog_scores.update(group_runs(train_chats, oof, train_spans))
 
-    # task 3.2: one global threshold on OOF train scores (selection happens on
-    # UNRECONCILED scores: reconciliation is post-hoc and never enters the
-    # threshold decision; design decision 3). The reported/logged OOF macro
-    # uses reconciled answers so it is comparable to the val number.
     thr, train_macro_unrecon = threshold_search(dialog_scores, gold, verticals)
     (_, oof_f1s, oof_macro, oof_counts,
      oof_label_f1s, oof_label_macro) = _oof_per_vertical(
@@ -2064,20 +1058,23 @@ def main(train_only: bool = False) -> None:
 
     if train_only:
         if save_dir is not None:
-            # full-fit artifacts are built from train only; validation is never
-            # read on this path
-            context_model = fit_context_fullfit(contexts_train, y_train)
-            dialog_model = fit_dialog_prior_fullfit(dialog_texts_train, y_dialog)
+            provider_states, _, _ = feat.fit_full_providers(
+                train_batch, resources, labels, encoder_available=encoder_available)
             final = fit_final_gbm(X_train, y_train)
+            feature_state = {
+                "vocab": list(vocab),
+                "priors": priors,
+                "providers": provider_states,
+            }
             manifest = save_artifact_bundle(
-                save_dir, model=final, context_model=context_model,
-                dialog_model=dialog_model, priors=priors, style_pref=style_pref,
-                vocab=vocab, feature_names=list(X_train.columns), threshold=thr,
-                encoder_name=encoder_name, encoder_model_path=encoder_model_path)
+                save_dir, model=final, feature_state=feature_state,
+                style_pref=style_pref, feature_names=list(X_train.columns),
+                active_blocks=active_blocks, threshold=thr,
+                encoder_name=encoder_name,
+                encoder_model_path=encoder_model_path)
             print(f"[artifacts] wrote bundle to {save_dir} "
                   f"(features={len(manifest['feature_names'])}, "
                   f"encoder={manifest['encoder']['name']}, thr={thr:.6f})")
-        # development mode: OOF train signal only, val is NOT evaluated
         print("[train-only] val evaluation skipped (protocol: once, final run)")
         _log_mlflow_run(
             params=_run_params("train-only", X_train.shape[1], encoder_name,
@@ -2095,29 +1092,29 @@ def main(train_only: bool = False) -> None:
                                   train_counts=train_counts))
         return
 
-    # refit on all train, then evaluate val EXACTLY ONCE (task 4.1)
     final = fit_final_gbm(X_train, y_train)
     val = cr.load_split("val")
-    X_val, y_val, val_chats, val_spans = build_dataset(val, wp, tp, priors)
-    contexts_val, dialog_texts_val, val_sizes = build_contexts(val, wp, tp)
-    assert len(contexts_val) == len(X_val) and sum(val_sizes) == len(contexts_val)
-    # stage-2 columns from train-fitted helpers only (tasks 2.1 + 2.2)
-    context_model = fit_context_fullfit(contexts_train, y_train)
-    dialog_model = fit_dialog_prior_fullfit(dialog_texts_train, y_dialog)
-    ctx_val = apply_context_fullfit(context_model, contexts_val)
-    dlg_val = apply_dialog_prior_fullfit(dialog_model, dialog_texts_val)
-    X_val = add_stage2(X_val, ctx_val, dlg_val, val_sizes)
+    val_batch = feat.prepare_dialogs(val, list(vocab))
+    provider_states, _, _ = feat.fit_full_providers(
+        train_batch, resources, labels, encoder_available=encoder_available)
+    val_external = None
     if score_table is not None:
-        # val scores come from the full-train encoder, written by the same script
         val_scores_path = cfg["val_scores_path"]
         val_table = load_score_table(val_scores_path)
         check_val_table_encoder(val_table, val_scores_path, encoder_name)
-        X_val = add_encoder_score(X_val, join_scores(val, wp, tp, val_table))
+        joined_val = join_scores(val_batch, val_table)
+        val_external = {SCORE_COLUMN: joined_val}
         print(f"[val] joined {len(val_table)} encoder scores from {val_scores_path}")
+    X_val, active_val, skipped_val = feat.build_eval_matrix(
+        val_batch, resources, provider_states,
+        encoder_available=(score_table is not None),
+        external_scores=val_external)
+    assert active_columns(active_val) == active_columns(active_blocks)
     assert X_val.shape[1] == X_train.shape[1]
     val_scores = final.predict_proba(X_val)[:, 1]
     assert val_scores.min() >= 0.0 and val_scores.max() <= 1.0
-    # dialogs with no candidates start as empty lists -> answer NONE
+    val_chats = val_batch.candidate_chats
+    val_spans = val_batch.candidate_spans
     val_dialogs = {c: [] for c in val.chat_id}
     val_dialogs.update(group_runs(val_chats, val_scores, val_spans))
 
@@ -2137,8 +1134,6 @@ def main(train_only: bool = False) -> None:
     print("  official reference: public non-BERT 0.817; "
           "proxy-era shipped val 0.7710 was the label average, not this metric")
 
-    # optional mlflow tracking: one run per execution. val was already scored
-    # exactly once above; logging reads those numbers (no second val pass).
     _log_mlflow_run(
         params=_run_params("train+val", X_train.shape[1], encoder_name,
                            "train", "val"),
@@ -2162,4 +1157,4 @@ def main(train_only: bool = False) -> None:
 
 
 if __name__ == "__main__":
-    main(train_only="--train-only" in sys.argv)
+    main()

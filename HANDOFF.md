@@ -1,6 +1,38 @@
-# HANDOFF — corrected tiny2 score tables, val 0.8169 (commit 877e441)
+# HANDOFF — staged feature builder in features.py (bundle v2)
 
-## Current state (2026-12-14 22:00, commit 877e441)
+## Current state (2026-12-15, change classifier-feature-builder)
+The feature pipeline is now a root-level `features.py` module with one-way imports:
+`features.py` imports only `candidate_recall.py`, pandas, numpy, scikit-learn, and the
+standard library; `classifier.py` imports `features`; `predict.py` imports both and
+`bert_span_scorer.py`. `features.py` owns the label-free candidate and dialog blocks,
+named text views, fitted providers, the block registry, provider-state validation, and
+`align_external_scores`; `classifier.py` owns training, threshold search, selection,
+MLflow, and bundle persistence.
+
+The builder stages are: Stage 1 candidate blocks (`numeric_shape`, `lexical_frames`,
+`seller_reaction`, `dialog_rank`, `deal_span`), Stage 2 dialog/candidate context blocks
+(`dialog_deal_state`, `deal_candidate_flags`, `cross_candidate_flags`), Stage 3 fitted
+providers and external scores (`context_score`, `dialog_prior`, `encoder_score`), and a
+Stage 4 derived listwise block contract. Classic mode resolves the same registry with the
+encoder provider unavailable by dependency, keeping the 33-column matrix.
+
+Prediction bundles are now `price-prediction-bundle-v2`: the manifest records ordered
+`blocks` and `feature_names`, while `classifier.joblib` carries `feature_state` with
+`vocab`, `priors`, and block-keyed `providers`. v1 bundles are rejected with an explicit
+rebuild message. Rebuild with:
+
+```bash
+python classifier.py --train-only --save-artifacts artifacts/tiny2-34
+```
+
+The rebuilt bundle matched the pre-refactor run exactly: threshold `0.260626`, OOF
+official macro-F1 `0.8236`, 34 ordered columns, and the full `data/test.csv` prediction
+is byte-identical to the saved baseline `answer.csv` (3,349 rows). The classic path
+emitted 33 columns and skipped encoder-dependent blocks. No validation evaluation was
+run for this refactor; val remains spent for the corrected tiny2 configuration (`0.8169`).
+Score tables and `models/tiny2_fulltrain.pt` were not modified.
+
+## Previous state (2026-12-14 22:00, commit 877e441)
 The BERT truncation bug is fixed and both tiny2 score tables were regenerated
 with the corrected code. `bert_span_scorer.encode_dialogs` had an inverted
 `intact` flag: kept head/tail spans lost their token indices (all fell back to

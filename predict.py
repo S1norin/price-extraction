@@ -7,7 +7,8 @@ applies the saved final GBM with the frozen global threshold and style
 reconciliation, and writes the task's `answer.csv` format.
 
 The training path in `classifier.py` remains sklearn-only and torch-free; this
-module is the runtime boundary that imports `bert_span_scorer.py` lazily.
+module is the runtime boundary that imports `bert_span_scorer.py` and scores
+the live encoder.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import os
 import sys
 import tempfile
 import time
+import types
 
 import joblib
 import numpy as np
@@ -28,12 +30,36 @@ import pandas as pd
 import bert_span_scorer as bss
 import candidate_recall as cr
 import classifier as clf
+import features as feat
 
 
 # --------------------------------------------------------------- bundle I/O
 
-def _expected_features() -> list[str]:
-    return list(clf.FEATURES) + list(clf.STAGE2_FEATURES) + [clf.SCORE_COLUMN]
+def _expected_blocks() -> list:
+    active, _ = feat.resolve_blocks(encoder_available=True)
+    return feat.block_manifest(active)
+
+
+def _validate_manifest_blocks(blocks, manifest_path: str) -> None:
+    expected = _expected_blocks()
+    if not isinstance(blocks, list):
+        raise ValueError(f"{manifest_path}: blocks field missing or invalid")
+    if len(blocks) != len(expected):
+        raise ValueError(
+            f"{manifest_path}: blocks mismatch; expected {len(expected)} blocks "
+            f"{[b['id'] for b in expected]}, got {blocks!r}")
+    for i, (got, exp) in enumerate(zip(blocks, expected)):
+        if not isinstance(got, dict):
+            raise ValueError(f"{manifest_path}: blocks[{i}] must be a JSON object")
+        if got.get("id") != exp["id"]:
+            raise ValueError(
+                f"{manifest_path}: blocks[{i}].id mismatch: expected "
+                f"{exp['id']!r}, got {got.get('id')!r}")
+        for field in ("version", "stage", "columns"):
+            if got.get(field) != exp[field]:
+                raise ValueError(
+                    f"{manifest_path}: block {exp['id']!r} {field} mismatch: "
+                    f"expected {exp[field]!r}, got {got.get(field)!r}")
 
 
 def validate_manifest_fields(manifest: dict, manifest_path: str = "manifest.json") -> dict:
@@ -41,11 +67,17 @@ def validate_manifest_fields(manifest: dict, manifest_path: str = "manifest.json
     if not isinstance(manifest, dict):
         raise ValueError(f"{manifest_path}: manifest must be a JSON object")
     schema = manifest.get("schema_version")
+    if schema == "price-prediction-bundle-v1":
+        raise ValueError(
+            f"{manifest_path}: schema_version {schema!r} is no longer supported; "
+            f"rebuild the bundle with `python classifier.py --train-only "
+            f"--save-artifacts <dir>`")
     if schema != clf.BUNDLE_SCHEMA:
         raise ValueError(
             f"{manifest_path}: unsupported schema_version {schema!r}; "
             f"expected {clf.BUNDLE_SCHEMA!r}")
-    expected = _expected_features()
+    _validate_manifest_blocks(manifest.get("blocks"), manifest_path)
+    expected = feat.expected_features(encoder_available=True)
     names = manifest.get("feature_names")
     if not isinstance(names, list) or list(names) != expected:
         raise ValueError(
@@ -72,6 +104,7 @@ def validate_manifest_fields(manifest: dict, manifest_path: str = "manifest.json
         raise ValueError(f"{manifest_path}: vocabulary missing, empty, or not a string list")
     return {
         "schema_version": schema,
+        "blocks": manifest["blocks"],
         "feature_names": list(names),
         "threshold": float(threshold),
         "encoder": {"name": encoder_name, "model_file": model_file},
@@ -85,8 +118,7 @@ def validate_bundle_consistency(manifest: dict, bundle: dict,
     """Refuse a manifest that disagrees with the pickled classifier state."""
     if not isinstance(bundle, dict):
         raise ValueError(f"{classifier_path}: classifier artifact must be a mapping")
-    required = {"gbm", "context_model", "dialog_model", "priors",
-                "style_pref", "vocab", "feature_names", "threshold"}
+    required = {"gbm", "feature_names", "threshold", "feature_state", "style_pref"}
     missing = sorted(required - set(bundle))
     if missing:
         raise ValueError(
@@ -96,7 +128,15 @@ def validate_bundle_consistency(manifest: dict, bundle: dict,
             f"manifest/joblib disagreement on feature_names: "
             f"{manifest_path} has {manifest['feature_names']!r}, "
             f"{classifier_path} has {bundle['feature_names']!r}")
-    if list(bundle["vocab"]) != list(manifest["vocabulary"]):
+    feature_state = bundle["feature_state"]
+    if not isinstance(feature_state, dict) or set(feature_state) != {
+            "vocab", "priors", "providers"}:
+        raise ValueError(
+            f"{classifier_path}: feature_state must hold exactly vocab, priors, providers")
+    if not isinstance(feature_state["priors"], dict):
+        raise ValueError(
+            f"{classifier_path}: feature_state priors must be a mapping")
+    if list(feature_state["vocab"]) != list(manifest["vocabulary"]):
         raise ValueError(
             f"manifest/joblib disagreement on vocabulary between "
             f"{manifest_path} and {classifier_path}")
@@ -109,12 +149,13 @@ def validate_bundle_consistency(manifest: dict, bundle: dict,
             f"manifest/joblib disagreement on threshold: "
             f"{manifest_path} has {manifest['threshold']!r}, "
             f"{classifier_path} has {bundle['threshold']!r}")
-    for key in ("context_model", "dialog_model"):
-        model = bundle[key]
-        if (not isinstance(model, dict)
-                or "vectorizer" not in model or "classifier" not in model):
-            raise ValueError(
-                f"{classifier_path}: {key} must be a mapping with vectorizer and classifier")
+    if not isinstance(bundle["style_pref"], dict):
+        raise ValueError(f"{classifier_path}: style_pref must be a mapping")
+    active, _ = feat.resolve_blocks(encoder_available=True)
+    try:
+        feat.validate_provider_states(active, feature_state["providers"])
+    except feat.FeatureConfigError as exc:
+        raise ValueError(f"{classifier_path}: {exc}") from exc
     gbm = bundle["gbm"]
     n_features = getattr(gbm, "n_features_in_", None)
     if n_features is not None and int(n_features) != len(manifest["feature_names"]):
@@ -187,93 +228,7 @@ def load_unlabeled_csv(path: str) -> pd.DataFrame:
     return out
 
 
-# ------------------------------------------------------- feature construction
-
-def build_candidate_rows(df: pd.DataFrame, word_pattern, tail_pattern,
-                         priors: dict) -> dict:
-    """Build the 31-feature base rows for an unlabeled DataFrame.
-
-    This mirrors `classifier.build_dataset` without the target column: the
-    same candidate generator, feature function, context windows, and dialog
-    texts are used, with rows kept in dialog order.
-    """
-    rows, chats, spans, keys, contexts, dialog_texts, dialog_sizes = [], [], [], [], [], [], []
-    for row in df.itertuples():
-        msgs = row.msgs
-        cands = cr.dialog_candidates_pos(msgs, word_pattern, tail_pattern)
-        prior = priors.get(row.vertical)
-        feats = clf.dialog_features(msgs, cands, prior, word_pattern)
-        for (span, mi, s, e) in cands:
-            text = msgs[mi].get("text", "") or ""
-            contexts.append(clf.candidate_context(text, s, e))
-        dialog_texts.append(clf.dialog_text(msgs))
-        dialog_sizes.append(len(cands))
-        for (span, mi, s, e), feat in zip(cands, feats):
-            rows.append(feat)
-            chats.append(str(row.chat_id))
-            spans.append(span)
-            keys.append((str(row.chat_id), int(mi), int(s), int(e)))
-    X = pd.DataFrame(rows, columns=clf.FEATURES)
-    return {
-        "X": X,
-        "chats": chats,
-        "spans": spans,
-        "keys": keys,
-        "contexts": contexts,
-        "dialog_texts": dialog_texts,
-        "dialog_sizes": dialog_sizes,
-    }
-
-
-def add_stage2_features(base: dict, bundle: dict) -> pd.DataFrame:
-    """Append saved context_score and dialog_prior columns to the base matrix."""
-    X = base["X"]
-    if len(X) == 0:
-        return pd.DataFrame(columns=list(clf.FEATURES) + list(clf.STAGE2_FEATURES))
-    contexts = base["contexts"]
-    dialog_texts = base["dialog_texts"]
-    sizes = base["dialog_sizes"]
-    assert len(contexts) == len(X) and sum(sizes) == len(contexts)
-    ctx = clf.apply_context_fullfit(bundle["context_model"], contexts)
-    dlg = clf.apply_dialog_prior_fullfit(bundle["dialog_model"], dialog_texts)
-    return clf.add_stage2(X, ctx, dlg, sizes)
-
-
-def attach_encoder_scores(X: pd.DataFrame, keys: list, score_rows: list[dict],
-                          feature_names: list[str]) -> pd.DataFrame:
-    """Join live encoder rows by candidate location; refuse missing/extra rows."""
-    lookup: dict = {}
-    for r in score_rows:
-        key = (str(r["chat_id"]), int(r["msg_index"]),
-               int(r["span_start"]), int(r["span_end"]))
-        value = float(r["score"])
-        if not (0.0 <= value <= 1.0):
-            raise ValueError(f"live encoder score out of [0, 1] at {key}: {value}")
-        # Two span forms can share one location (for example a non-breaking
-        # and a space-joined digit run); score_examples emits one row per span,
-        # and the score-table writer keeps the first row per location. Match
-        # that rule so live prediction joins the same score the training path
-        # would have used.
-        if key not in lookup:
-            lookup[key] = value
-    missing = [k for k in keys if k not in lookup]
-    if missing:
-        raise RuntimeError(
-            f"missing live encoder score for candidate at {missing[0]} "
-            f"(total missing: {len(missing)}); refusing to impute a score")
-    extra = sorted(set(lookup) - set(keys))
-    if extra:
-        raise RuntimeError(
-            f"live encoder returned {len(extra)} score row(s) not matching candidates: "
-            f"{extra[:3]}")
-    scores = np.asarray([lookup[k] for k in keys], dtype=float)
-    out = clf.add_encoder_score(X, scores)
-    if list(out.columns) != list(feature_names):
-        raise ValueError(
-            f"prediction feature order mismatch: expected {list(feature_names)}, "
-            f"got {list(out.columns)}")
-    return out
-
+# --------------------------------------------------------------- prediction
 
 def select_answers(chats: list, probs, spans: list, chat_ids: list,
                    threshold: float, style_pref: dict) -> dict:
@@ -281,7 +236,7 @@ def select_answers(chats: list, probs, spans: list, chat_ids: list,
     chat_ids = [str(c) for c in chat_ids]
     chats = [str(c) for c in chats]
     dialog_scores = {c: [] for c in chat_ids}
-    dialog_scores.update(clf.group_runs(chats, [float(p) for p in probs], list(spans)))
+    dialog_scores.update(feat.group_runs(chats, [float(p) for p in probs], list(spans)))
     answers = clf.pick_answers(dialog_scores, float(threshold), style_pref)
     missing = [c for c in chat_ids if c not in answers]
     if missing:
@@ -289,17 +244,17 @@ def select_answers(chats: list, probs, spans: list, chat_ids: list,
     return answers
 
 
-# --------------------------------------------------------------- prediction
-
 def predict_dialogs(df: pd.DataFrame, manifest: dict, bundle: dict,
                     encoder_path: str, device: str | None = None,
                     log=print) -> tuple[dict, dict]:
     """Run the full label-free prediction path on an input DataFrame."""
     t0 = time.perf_counter()
-    wp = cr.build_word_pattern(manifest["vocabulary"])
-    tp = cr.build_tail_pattern(manifest["vocabulary"])
-    base = build_candidate_rows(df, wp, tp, bundle["priors"])
-    X = add_stage2_features(base, bundle)
+    vocabulary = manifest["vocabulary"]
+    resources = feat.FeatureResources(
+        vocab=list(vocabulary),
+        priors=bundle["feature_state"]["priors"])
+    wp, tp = feat.patterns_from_vocabulary(vocabulary)
+    batch = feat.prepare_dialogs(df, vocabulary)
 
     encoder_name = manifest["encoder"]["name"]
     resolved = bss.resolve_device(device)
@@ -307,15 +262,25 @@ def predict_dialogs(df: pd.DataFrame, manifest: dict, bundle: dict,
     score_rows = bss.score_dialogs(
         df, wp, tp, encoder_name, model_path=None, device=resolved,
         fold=-1, log=log, split_label="input", model=model)
-    X = attach_encoder_scores(X, base["keys"], score_rows, manifest["feature_names"])
+    external_scores = {
+        feat.SCORE_COLUMN: feat.align_external_scores(
+            batch, score_rows, feat.SCORE_COLUMN)
+    }
+    X, active_blocks, skipped_blocks = feat.build_eval_matrix(
+        batch, resources, bundle["feature_state"]["providers"],
+        encoder_available=True, external_scores=external_scores)
+    if list(X.columns) != list(manifest["feature_names"]):
+        raise ValueError(
+            f"prediction feature order mismatch: expected "
+            f"{list(manifest['feature_names'])}, got {list(X.columns)}")
 
     if len(X):
         probs = bundle["gbm"].predict_proba(X)[:, 1]
     else:
         probs = np.asarray([], dtype=float)
     chat_ids = [str(c) for c in df["chat_id"]]
-    answers = select_answers(base["chats"], probs, base["spans"], chat_ids,
-                             manifest["threshold"], bundle["style_pref"])
+    answers = select_answers(batch.candidate_chats, probs, batch.candidate_spans,
+                             chat_ids, manifest["threshold"], bundle["style_pref"])
     info = {
         "dialogs": len(chat_ids),
         "candidates": len(X),
@@ -369,12 +334,12 @@ def run_batch(input_path: str, output_path: str, artifacts_dir: str,
 def selfcheck() -> None:
     """Lightweight checks for manifest, feature, join, and CSV contracts."""
     print("== predict selfcheck ==")
-    expected = _expected_features()
-    assert len(expected) == 34, "expected 34 feature columns"
+    expected = feat.expected_features(encoder_available=True)
+    expected_blocks = _expected_blocks()
 
-    # manifest field guards (no torch / no model needed)
     good_manifest = {
         "schema_version": clf.BUNDLE_SCHEMA,
+        "blocks": expected_blocks,
         "feature_names": expected,
         "threshold": 0.3,
         "encoder": {"name": "tiny2", "model_file": clf.BUNDLE_ENCODER},
@@ -383,19 +348,67 @@ def selfcheck() -> None:
     }
     normalized = validate_manifest_fields(good_manifest, "test-manifest.json")
     assert normalized["threshold"] == 0.3
+    bad_blocks = [dict(b) for b in expected_blocks]
+    bad_blocks[0]["version"] = 99
     for bad, field in (
         ({**good_manifest, "schema_version": "wrong"}, "schema_version"),
         ({**good_manifest, "feature_names": expected[:-1]}, "feature_names"),
         ({**good_manifest, "threshold": None}, "threshold"),
         ({**good_manifest, "encoder": {"name": "bogus"}}, "encoder"),
         ({**good_manifest, "vocabulary": []}, "vocabulary"),
+        ({**good_manifest, "blocks": []}, "blocks"),
+        ({**good_manifest, "blocks": bad_blocks}, "numeric_shape"),
     ):
         try:
             validate_manifest_fields(bad, "test-manifest.json")
         except ValueError as exc:
             assert field in str(exc), f"manifest error should name {field}: {exc}"
+            if field == "numeric_shape":
+                assert "version" in str(exc), str(exc)
         else:
             raise AssertionError(f"manifest guard missing for {field}")
+    try:
+        validate_manifest_fields(
+            {**good_manifest, "schema_version": "price-prediction-bundle-v1"},
+            "test-manifest.json")
+    except ValueError as exc:
+        assert "price-prediction-bundle-v1" in str(exc) and "rebuild" in str(exc), str(exc)
+    else:
+        raise AssertionError("v1 bundle was not rejected with a rebuild message")
+
+    fake_bundle = {
+        "gbm": types.SimpleNamespace(n_features_in_=len(expected)),
+        "feature_names": expected,
+        "threshold": 0.3,
+        "feature_state": {
+            "vocab": ["13 тысяч"],
+            "priors": {"Goods": 2000.0},
+            "providers": {
+                "context_score": {"vectorizer": object(), "classifier": object()},
+                "dialog_prior": {"vectorizer": object(), "classifier": object()},
+            },
+        },
+        "style_pref": {},
+    }
+    validate_bundle_consistency(normalized, fake_bundle, "m.json", "c.joblib")
+    for mutate, field in (
+        (lambda b: b["feature_names"].pop(), "feature_names"),
+        (lambda b: b.update(threshold=0.4), "threshold"),
+        (lambda b: b["feature_state"].update(vocab=["other"]), "vocabulary"),
+        (lambda b: b["feature_state"]["providers"].pop("dialog_prior"),
+         "dialog_prior"),
+        (lambda b: b["feature_state"]["providers"].update(extra={}), "extra"),
+        (lambda b: setattr(b["gbm"], "n_features_in_", 3), "gbm expects"),
+    ):
+        import copy
+        bad_bundle = copy.deepcopy(fake_bundle)
+        mutate(bad_bundle)
+        try:
+            validate_bundle_consistency(normalized, bad_bundle, "m.json", "c.joblib")
+        except ValueError as exc:
+            assert field in str(exc), f"bundle error should name {field}: {exc}"
+        else:
+            raise AssertionError(f"bundle guard missing for {field}")
     with tempfile.TemporaryDirectory() as td:
         try:
             load_bundle(td)
@@ -403,9 +416,8 @@ def selfcheck() -> None:
             assert "manifest.json" in str(exc), f"missing member error should name file: {exc}"
         else:
             raise AssertionError("load_bundle accepted a directory with no bundle members")
-    print("  manifest schema/order/threshold/encoder/vocabulary guards  OK")
+    print("  manifest schema/blocks/order/threshold/encoder/vocabulary guards  OK")
 
-    # input parsing ignores any target column
     rows = [
         {
             "chat_id": "001", "vertical": "Goods",
@@ -435,34 +447,42 @@ def selfcheck() -> None:
         print("  target column is ignored; chat_id stays a string  OK")
 
         vocab = sorted(set(cr.WORD_FALLBACK), key=len, reverse=True)
-        wp = cr.build_word_pattern(vocab)
-        tp = cr.build_tail_pattern(vocab)
-        base = build_candidate_rows(df_with, wp, tp, {"Goods": 2000.0})
-        base_without = build_candidate_rows(df_without, wp, tp, {"Goods": 2000.0})
-        assert base["keys"] == base_without["keys"]
-        assert base["X"].equals(base_without["X"])
-        assert base["X"].columns.tolist() == list(clf.FEATURES)
-        assert len(base["keys"]) > 0, "fixture must have candidates"
+        resources = feat.FeatureResources(vocab=list(vocab),
+                                          priors={"Goods": 2000.0})
+        batch = feat.prepare_dialogs(df_with, vocab)
+        batch_without = feat.prepare_dialogs(df_without, vocab)
+        X_lf, _ = feat.build_label_free_features(batch, resources)
+        X_lf_without, _ = feat.build_label_free_features(batch_without, resources)
+        assert batch.candidate_keys == batch_without.candidate_keys
+        pd.testing.assert_frame_equal(X_lf.reset_index(drop=True),
+                                      X_lf_without.reset_index(drop=True))
+        assert list(X_lf.columns) == feat.FEATURES
+        assert len(batch.candidates) > 0, "fixture must have candidates"
         print("  label-free feature rows match whether target is present  OK")
 
-        # missing live encoder score refuses the dialog
         try:
-            attach_encoder_scores(base["X"], base["keys"], [], expected)
+            feat.align_external_scores(batch, [], feat.SCORE_COLUMN)
         except RuntimeError as exc:
             assert "missing live encoder score" in str(exc)
         else:
             raise AssertionError("missing encoder score was not refused")
-        print("  missing live encoder score refuses candidate join  OK")
+        score_rows = []
+        for cid, mi, s, e in batch.candidate_keys:
+            score_rows.append({"chat_id": cid, "msg_index": mi,
+                               "span_start": s, "span_end": e, "score": 0.8})
+        score_rows.insert(1, dict(score_rows[0], score=0.1))
+        aligned = feat.align_external_scores(batch, score_rows, feat.SCORE_COLUMN)
+        assert aligned[0] == 0.8, "first row per location must win"
+        print("  missing live encoder score refuses candidate join; duplicate row "
+              "keeps first  OK")
 
-        # candidate-less dialog answers NONE
-        answers = select_answers(base["chats"], [0.9] * len(base["keys"]),
-                                 base["spans"], ["001", "002"],
+        answers = select_answers(batch.candidate_chats, [0.9] * len(batch.candidates),
+                                 batch.candidate_spans, ["001", "002"],
                                  threshold=0.3, style_pref={})
         assert answers["001"] == clf.NONE, answers
-        assert answers["002"] in base["spans"], answers
+        assert answers["002"] in batch.candidate_spans, answers
         print("  candidate-less dialog answers NONE  OK")
 
-        # CSV writer preserves comma prices and exact header
         out = os.path.join(td, "answer.csv")
         n = write_answers(out, ["007"], {"007": "12,5к"})
         assert n == 1
