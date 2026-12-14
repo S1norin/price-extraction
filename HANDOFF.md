@@ -1,9 +1,11 @@
 # HANDOFF — official Stepik metric is now the objective, val 0.8210
 
 ## Where this stands (2026-12-14 16:05)
-The OpenSpec change `classifier-official-metric` is implemented, measured and
-confirmed by its one validation run. All 17 tasks are checked; the change is
-not archived yet.
+The OpenSpec change `classifier-official-metric` is implemented, measured,
+confirmed by its one validation run, synced into
+`openspec/specs/candidate-classification/spec.md`, and archived under
+`openspec/changes/archive/2026-12-14-classifier-official-metric/`. All 17 tasks
+are checked.
 
 `classifier.py` now tunes and reports the task's own metric: per vertical
 `F1 = 2*C/(P+T)` on exact string match (`P` = dialogs answered with a price,
@@ -48,15 +50,12 @@ val run for this configuration. Full record, including the comparison table:
 
 ## What is next
 
-1. Archive `classifier-official-metric`: sync its delta into
-   `openspec/specs/candidate-classification/spec.md` and move the change under
-   `openspec/changes/archive/` (not done yet).
-2. `classifier-bert-span-scorer` task `4.2` (modernbert OOF table) is still
+1. `classifier-bert-span-scorer` task `4.2` (modernbert OOF table) is still
    unmeasured; the GPU was idle at 15:32 (24.5 GB card, 1 MiB used) and the run
    needs about 20 GB. Task `4.3` is effectively satisfied by the tiny2 val run,
-   and `4.5` does not fire because `0.8002` beats `0.7529`. Note that any
-   encoder comparison should now be reported under the official metric.
-3. `source_change` in the MLflow params and tags still says
+   and `4.5` does not fire because `0.8002` beats `0.7529`. Any encoder
+   comparison should now be reported under the official metric.
+2. `source_change` in the MLflow params and tags still says
    `classifier-deal-closure` in every run; it has been stale since the
    cross-candidate change. It is unrelated to the metric work and was left
    untouched.
