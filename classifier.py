@@ -31,13 +31,19 @@ reference solutions are used; all vocabularies are hand-written from this
 project's own EDA taxonomy or mined from train.
 """
 
+import importlib.metadata
 import json
 import math
 import os
+import platform
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+from datetime import datetime, timezone
 
+import joblib
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
@@ -371,13 +377,24 @@ def context_score_oof(contexts: list, y: np.ndarray, splits: list) -> np.ndarray
     return scores
 
 
+def fit_context_fullfit(train_contexts: list, y_train: np.ndarray) -> dict:
+    """Fit the saveable full-train context model (vectorizer + classifier)."""
+    vec = _tfidf_vectorizer().fit(train_contexts)
+    clf = _logreg(False).fit(vec.transform(train_contexts), y_train)
+    return {"vectorizer": vec, "classifier": clf}
+
+
+def apply_context_fullfit(model: dict, contexts: list) -> np.ndarray:
+    """Score new contexts with a fitted full-train context model."""
+    return model["classifier"].predict_proba(
+        model["vectorizer"].transform(contexts))[:, 1]
+
+
 def context_score_fullfit(train_contexts: list, y_train: np.ndarray,
                           contexts: list) -> np.ndarray:
     """Scores for new contexts from a vectorizer+classifier fit on all train
     contexts only (val labels never enter)."""
-    vec = _tfidf_vectorizer().fit(train_contexts)
-    clf = _logreg(False).fit(vec.transform(train_contexts), y_train)
-    return clf.predict_proba(vec.transform(contexts))[:, 1]
+    return apply_context_fullfit(fit_context_fullfit(train_contexts, y_train), contexts)
 
 
 def dialog_prior_oof(dialog_texts: list, y_dialog: np.ndarray) -> np.ndarray:
@@ -393,12 +410,32 @@ def dialog_prior_oof(dialog_texts: list, y_dialog: np.ndarray) -> np.ndarray:
     return scores
 
 
+def fit_dialog_prior_fullfit(train_texts: list, y_dialog: np.ndarray) -> dict:
+    """Fit the saveable full-train dialog prior model (vectorizer + classifier)."""
+    vec = _tfidf_vectorizer().fit(train_texts)
+    clf = _logreg(True).fit(vec.transform(train_texts), y_dialog)
+    return {"vectorizer": vec, "classifier": clf}
+
+
+def apply_dialog_prior_fullfit(model: dict, texts: list) -> np.ndarray:
+    """Score new dialog texts with a fitted full-train dialog prior model."""
+    return model["classifier"].predict_proba(
+        model["vectorizer"].transform(texts))[:, 1]
+
+
 def dialog_prior_fullfit(train_texts: list, y_dialog: np.ndarray,
                          texts: list) -> np.ndarray:
     """Priors for new dialogs from a model fit on all train dialogs only."""
-    vec = _tfidf_vectorizer().fit(train_texts)
-    clf = _logreg(True).fit(vec.transform(train_texts), y_dialog)
-    return clf.predict_proba(vec.transform(texts))[:, 1]
+    return apply_dialog_prior_fullfit(
+        fit_dialog_prior_fullfit(train_texts, y_dialog), texts)
+
+
+def fit_final_gbm(X: pd.DataFrame, y: np.ndarray) -> HistGradientBoostingClassifier:
+    """The shipped final GBM configuration, fit on full train."""
+    final = HistGradientBoostingClassifier(max_iter=300, learning_rate=0.06,
+                                           random_state=42)
+    final.fit(X, y)
+    return final
 
 
 def add_stage2(X: pd.DataFrame, ctx_scores: np.ndarray,
@@ -415,14 +452,25 @@ def add_stage2(X: pd.DataFrame, ctx_scores: np.ndarray,
 
 # ------------------------------------------------- encoder score-table join
 
-# Optional integration (classifier-bert-span-scorer): `--scores <table>` joins a
-# BERT span-scorer table into one extra per-candidate column. The table is a
-# plain CSV written by `bert_span_scorer.py`, so this module keeps importing
-# nothing from torch or transformers and the no-lightgbm/xgboost/catboost
-# assertion still holds. Without the flag the matrix stays at its shipped width.
-SCORES_FLAG = "--scores"
-VAL_SCORES_FLAG = "--val-scores"
+# Encoder score-table integration: the default scoring path joins the
+# fine-tuned encoder's per-candidate scores from a plain CSV written by
+# `bert_span_scorer.py`. This module keeps importing nothing from torch or
+# transformers; `--classic` is the explicit 33-column fallback.
+BERT_SCORES_FLAG = "--bert-scores"
+BERT_VAL_SCORES_FLAG = "--bert-val-scores"
+BERT_MODEL_FLAG = "--bert-model"
+SAVE_ARTIFACTS_FLAG = "--save-artifacts"
+CLASSIC_FLAG = "--classic"
+MLFLOW_FLAG = "--mlflow"
+TRAIN_ONLY_FLAG = "--train-only"
+SKIP_SELFCHECK_FLAG = "--skip-selfcheck"
+DEFAULT_BERT_SCORES = os.path.join("scores", "tiny2_oof_train.csv")
 SCORE_COLUMN = "encoder_score"
+BUNDLE_SCHEMA = "price-prediction-bundle-v1"
+BUNDLE_MANIFEST = "manifest.json"
+BUNDLE_CLASSIFIER = "classifier.joblib"
+BUNDLE_ENCODER = "encoder.pt"
+KNOWN_ENCODERS = ("tiny2", "modernbert")
 
 
 class MissingScoreError(RuntimeError):
@@ -437,6 +485,17 @@ def load_score_table(path: str) -> pd.DataFrame:
     missing = need - set(table.columns)
     assert not missing, f"{path} is missing column(s) {sorted(missing)}"
     return table
+
+
+def check_val_table_encoder(table: pd.DataFrame, path: str,
+                            encoder_name: str) -> None:
+    """Refuse a val table whose encoder differs from the train table's."""
+    values = table["encoder"].dropna().astype(str)
+    found = sorted(set(values))
+    if len(values) != len(table) or found != [encoder_name]:
+        raise AssertionError(
+            f"val score table {path} carries encoder(s) {found}, expected "
+            f"{encoder_name!r} from the train table")
 
 
 def dialog_fold_map(chat_ids, n_splits: int = FOLDS) -> dict:
@@ -487,6 +546,198 @@ def add_encoder_score(X: pd.DataFrame, scores: np.ndarray) -> pd.DataFrame:
                      axis=1)
 
 
+_VALUE_FLAGS = (BERT_SCORES_FLAG, BERT_VAL_SCORES_FLAG, BERT_MODEL_FLAG,
+                SAVE_ARTIFACTS_FLAG)
+_BOOL_FLAGS = (CLASSIC_FLAG, MLFLOW_FLAG, TRAIN_ONLY_FLAG, SKIP_SELFCHECK_FLAG)
+_REMOVED_FLAGS = {"--scores": BERT_SCORES_FLAG,
+                  "--val-scores": BERT_VAL_SCORES_FLAG,
+                  "--encoder-model": BERT_MODEL_FLAG}
+
+
+def parse_cli(argv):
+    """Parse the classifier flags with a strict allowlist (unknown flags fail)."""
+    opts = {f: None for f in _VALUE_FLAGS}
+    opts.update({f: False for f in _BOOL_FLAGS})
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in _REMOVED_FLAGS:
+            raise SystemExit(
+                f"unknown option {tok}: removed; use {_REMOVED_FLAGS[tok]} instead")
+        if tok in _VALUE_FLAGS:
+            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                raise SystemExit(f"{tok} requires a value")
+            if opts[tok] is not None:
+                raise SystemExit(f"{tok} given more than once")
+            opts[tok] = argv[i + 1]
+            i += 2
+            continue
+        if tok in _BOOL_FLAGS:
+            opts[tok] = True
+            i += 1
+            continue
+        if tok.startswith("--"):
+            raise SystemExit(f"unknown option {tok}")
+        raise SystemExit(f"unexpected argument {tok}")
+    return opts
+
+
+def _missing_score_table_message(path, split, encoder_name=None):
+    if split == "train":
+        cmd_name = "tiny2" if path == DEFAULT_BERT_SCORES else "<encoder>"
+        return (f"encoder score table not found at {path}. Generate it with: "
+                f"python bert_span_scorer.py --oof {cmd_name} --out {path}, "
+                f"or pass --classic for the 33-column fallback.")
+    return (f"encoder validation score table not found at {path}. Generate it with: "
+            f"python bert_span_scorer.py --val {encoder_name or '<encoder>'} "
+            f"--out {path}.")
+
+
+def _read_table_encoder(path):
+    try:
+        meta = pd.read_csv(path, usecols=["encoder"])
+    except Exception as exc:
+        raise SystemExit(f"cannot read score table {path}: {exc}") from exc
+    encs = sorted({str(x) for x in meta["encoder"].dropna()})
+    if len(encs) != 1:
+        raise SystemExit(
+            f"score table {path} must carry exactly one encoder, got {encs}")
+    if encs[0] not in KNOWN_ENCODERS:
+        raise SystemExit(
+            f"unknown encoder {encs[0]!r} in {path}; "
+            f"expected one of {list(KNOWN_ENCODERS)}")
+    return encs[0]
+
+
+def resolve_scoring_config(opts, train_only):
+    """Resolve encoder inputs and reject conflicting or inert flags early."""
+    save_dir = opts.get(SAVE_ARTIFACTS_FLAG)
+    bert_flags = [f for f in (BERT_SCORES_FLAG, BERT_VAL_SCORES_FLAG, BERT_MODEL_FLAG)
+                  if opts.get(f) is not None]
+    if opts.get(CLASSIC_FLAG):
+        conflicts = list(bert_flags)
+        if save_dir is not None:
+            conflicts.append(SAVE_ARTIFACTS_FLAG)
+        if conflicts:
+            raise SystemExit(f"{CLASSIC_FLAG} conflicts with {', '.join(conflicts)}")
+        return {"classic": True, "scores_path": None, "val_scores_path": None,
+                "encoder_name": None, "encoder_model_path": None, "save_dir": None}
+    if save_dir is not None and not train_only:
+        raise SystemExit(f"{SAVE_ARTIFACTS_FLAG} is supported only with --train-only")
+    if opts.get(BERT_MODEL_FLAG) is not None and save_dir is None:
+        raise SystemExit(f"{BERT_MODEL_FLAG} requires {SAVE_ARTIFACTS_FLAG}")
+    if opts.get(BERT_VAL_SCORES_FLAG) is not None and train_only:
+        raise SystemExit(f"{BERT_VAL_SCORES_FLAG} is not used with {TRAIN_ONLY_FLAG}")
+
+    scores_path = opts.get(BERT_SCORES_FLAG) or DEFAULT_BERT_SCORES
+    if not os.path.isfile(scores_path):
+        raise SystemExit(_missing_score_table_message(scores_path, "train"))
+    encoder_name = _read_table_encoder(scores_path)
+
+    val_scores_path = None
+    if not train_only:
+        val_scores_path = opts.get(BERT_VAL_SCORES_FLAG) or os.path.join(
+            os.path.dirname(os.path.abspath(scores_path)),
+            f"{encoder_name}_val.csv")
+        if not os.path.isfile(val_scores_path):
+            raise SystemExit(
+                _missing_score_table_message(val_scores_path, "val", encoder_name))
+
+    encoder_model_path = None
+    if save_dir is not None:
+        encoder_model_path = opts.get(BERT_MODEL_FLAG) or os.path.join(
+            "models", f"{encoder_name}_fulltrain.pt")
+        if not os.path.isfile(encoder_model_path):
+            raise SystemExit(f"encoder checkpoint not found at {encoder_model_path}")
+
+    return {"classic": False, "scores_path": scores_path,
+            "val_scores_path": val_scores_path, "encoder_name": encoder_name,
+            "encoder_model_path": encoder_model_path, "save_dir": save_dir}
+
+
+def _pkg_version(name: str):
+    """Installed distribution version without importing the package."""
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def save_artifact_bundle(out_dir: str, *, model, context_model: dict,
+                         dialog_model: dict, priors: dict, style_pref: dict,
+                         vocab: list, feature_names: list, threshold: float,
+                         encoder_name: str, encoder_model_path: str) -> dict:
+    """Write a self-contained prediction bundle atomically.
+
+    All inputs are validated before the target directory is touched, so a
+    missing or invalid input cannot leave a partial bundle behind.
+    """
+    if not str(out_dir).strip():
+        raise ValueError("artifact output directory must be non-empty")
+    if encoder_name not in KNOWN_ENCODERS:
+        raise ValueError(
+            f"unknown encoder {encoder_name!r}; expected one of {list(KNOWN_ENCODERS)}")
+    if not os.path.isfile(encoder_model_path):
+        raise FileNotFoundError(
+            f"encoder checkpoint not found at {encoder_model_path}")
+    expected = list(FEATURES) + list(STAGE2_FEATURES) + [SCORE_COLUMN]
+    if list(feature_names) != expected:
+        raise ValueError(
+            f"feature order mismatch: expected {expected}, got {list(feature_names)}")
+    threshold = float(threshold)
+    if not math.isfinite(threshold):
+        raise ValueError(f"threshold must be finite, got {threshold!r}")
+    if not isinstance(vocab, list) or not vocab:
+        raise ValueError("candidate vocabulary must be a non-empty list")
+
+    bundle = {
+        "gbm": model,
+        "context_model": context_model,
+        "dialog_model": dialog_model,
+        "priors": priors,
+        "style_pref": style_pref,
+        "vocab": list(vocab),
+        "feature_names": list(feature_names),
+        "threshold": threshold,
+    }
+    manifest = {
+        "schema_version": BUNDLE_SCHEMA,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "feature_names": list(feature_names),
+        "threshold": threshold,
+        "encoder": {"name": encoder_name, "model_file": BUNDLE_ENCODER},
+        "vocabulary": list(vocab),
+        "library_versions": {
+            "python": platform.python_version(),
+            "numpy": np.__version__,
+            "pandas": pd.__version__,
+            "scikit-learn": _pkg_version("scikit-learn"),
+            "joblib": joblib.__version__,
+            "torch": _pkg_version("torch"),
+            "transformers": _pkg_version("transformers"),
+        },
+    }
+
+    out_dir = os.path.abspath(out_dir)
+    parent = os.path.dirname(out_dir) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=".artifacts-", dir=parent)
+    try:
+        joblib.dump(bundle, os.path.join(tmp, BUNDLE_CLASSIFIER))
+        shutil.copyfile(encoder_model_path, os.path.join(tmp, BUNDLE_ENCODER))
+        with open(os.path.join(tmp, BUNDLE_MANIFEST), "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, ensure_ascii=False, indent=2)
+        if os.path.isdir(out_dir) and not os.path.islink(out_dir):
+            shutil.rmtree(out_dir)
+        elif os.path.exists(out_dir) or os.path.islink(out_dir):
+            os.remove(out_dir)
+        os.replace(tmp, out_dir)
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return manifest
+
+
 # ------------------------------------------------------------ lexical frames
 
 def _any_word(window: str, words: list) -> int:
@@ -518,7 +769,17 @@ def frame_features(msg_text: str, s: int, e: int) -> dict:
 # is passed, so classifier.py keeps its sklearn-only runtime and the
 # no-lightgbm/xgboost/catboost assertion still passes on machines without it.
 MLFLOW_EXPERIMENT = "avito-price-classifier"
-MLFLOW_FLAG = "--mlflow"
+
+
+def _run_params(stage: str, n_features: int, encoder_name, train_split: str,
+                eval_split: str) -> dict:
+    """MLflow params shared by the train-only and train+val paths."""
+    return {"stage": stage, "n_features": n_features, "folds": FOLDS,
+            "gbm_max_iter": 300, "gbm_learning_rate": 0.06,
+            "gbm_random_state": 42, "reconciliation": "narrow",
+            "train_split": train_split, "eval_split": eval_split,
+            "encoder_score": encoder_name or "none",
+            "source_change": "classifier-deal-closure"}
 
 
 def _mlflow_creds() -> dict:
@@ -1171,7 +1432,7 @@ def threshold_search(dialog_scores: dict, gold: dict, verticals: dict) -> tuple:
 
 # ------------------------------------------------------------------- entry
 
-def selfcheck() -> None:
+def selfcheck(include_val_recall: bool = True) -> None:
     """Spot checks for tasks 2.1, 2.2, 2.3 and 2.4."""
     print("== selfcheck ==")
     # task 2.1: numeric normalization
@@ -1491,6 +1752,22 @@ def selfcheck() -> None:
           f"matrix {X_join.shape[1]} -> {X_with.shape[1]} columns, "
           f"priced best {joined[:n_first].max():.2f} / NONE best "
           f"{joined[n_first:].max():.2f}  OK")
+    check_val_table_encoder(fixture_table, "fixture-val.csv", "fixture")
+    try:
+        check_val_table_encoder(
+            fixture_table.assign(encoder="modernbert"), "fixture-val.csv", "fixture")
+    except AssertionError as exc:
+        assert "modernbert" in str(exc) and "fixture" in str(exc), str(exc)
+    else:
+        raise AssertionError("a val table from another encoder must be refused")
+    try:
+        check_val_table_encoder(
+            fixture_table.assign(encoder=None), "fixture-val.csv", "fixture")
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("a val table with missing encoder must be refused")
+    print("  val score table encoder guard  OK")
     # a dropped location stops the run and names it
     dropped = fixture_table.drop(index=0)
     try:
@@ -1550,11 +1827,109 @@ def selfcheck() -> None:
     cr.print_recall_table(train_rows, "train")
     train_recall = sum(r["recalled"] for r in train_rows) / len(train_rows)
     assert round(train_recall, 4) >= 0.9810, f"train recall floor broken: {train_recall:.4f}"
-    val = cr.load_split("val")
-    val_rows = cr.recall_rows(val, wp, tp, "val")
-    cr.print_recall_table(val_rows, "val")
-    val_recall = sum(r["recalled"] for r in val_rows) / len(val_rows)
-    assert round(val_recall, 4) >= 0.9763, f"val recall floor broken: {val_recall:.4f}"
+    if include_val_recall:
+        val = cr.load_split("val")
+        val_rows = cr.recall_rows(val, wp, tp, "val")
+        cr.print_recall_table(val_rows, "val")
+        val_recall = sum(r["recalled"] for r in val_rows) / len(val_rows)
+        assert round(val_recall, 4) >= 0.9763, f"val recall floor broken: {val_recall:.4f}"
+    else:
+        print("  [selfcheck] val recall check skipped for artifact save (validation unread)")
+
+    # classifier-encoder-default: CLI resolution, conflicts, and error messages.
+    # Fixtures use a temporary working directory and dummy CSVs, so they need
+    # no real score table, checkpoint, network access, or validation evaluation.
+    with tempfile.TemporaryDirectory() as tmp:
+        old_cwd = os.getcwd()
+        os.chdir(tmp)
+        try:
+            def _expect_cli_error(argv, is_train_only, *needles):
+                try:
+                    opts = parse_cli(argv)
+                    resolve_scoring_config(opts, is_train_only)
+                except SystemExit as exc:
+                    msg = str(exc)
+                    for needle in needles:
+                        assert needle in msg, (argv, msg, needle)
+                    return msg
+                raise AssertionError(f"expected SystemExit for {argv}")
+
+            os.makedirs("scores", exist_ok=True)
+            pd.DataFrame({"encoder": ["tiny2"]}).to_csv(
+                "scores/tiny2_oof_train.csv", index=False)
+            pd.DataFrame({"encoder": ["tiny2"]}).to_csv(
+                "scores/tiny2_val.csv", index=False)
+            cfg_default = resolve_scoring_config(parse_cli([]), train_only=True)
+            assert cfg_default["scores_path"] == "scores/tiny2_oof_train.csv"
+            assert cfg_default["encoder_name"] == "tiny2"
+            cfg_val = resolve_scoring_config(parse_cli([]), train_only=False)
+            assert os.path.basename(cfg_val["val_scores_path"]) == "tiny2_val.csv"
+            cfg_classic = resolve_scoring_config(
+                parse_cli(["--classic"]), train_only=True)
+            assert cfg_classic["classic"] and cfg_classic["scores_path"] is None
+            print("  CLI default and classic resolution  OK")
+
+            for flag, value in (("--bert-scores", "x"),
+                                ("--bert-val-scores", "y"),
+                                ("--bert-model", "z")):
+                _expect_cli_error(["--classic", flag, value], True, flag)
+            _expect_cli_error(["--classic", "--save-artifacts", "out"], True,
+                              "--classic", "--save-artifacts")
+            _expect_cli_error(["--bert-model", "m.pt", "--train-only"], True,
+                              "--bert-model", "--save-artifacts")
+            _expect_cli_error(["--bert-val-scores", "v.csv", "--train-only"], True,
+                              "--bert-val-scores", "--train-only")
+            _expect_cli_error(["--save-artifacts", "out"], False,
+                              "--save-artifacts", "--train-only")
+            print("  CLI conflict and inert-flag rejection  OK")
+
+            for old, new in (("--scores", "--bert-scores"),
+                             ("--val-scores", "--bert-val-scores"),
+                             ("--encoder-model", "--bert-model")):
+                _expect_cli_error([old, "x"], True, old, new)
+            _expect_cli_error(["--bogus"], True, "unknown option --bogus")
+            print("  CLI removed and unknown flag rejection  OK")
+
+            custom_dir = os.path.join(tmp, "custom")
+            os.makedirs(custom_dir, exist_ok=True)
+            custom = os.path.join(custom_dir, "tiny2_oof.csv")
+            custom_val = os.path.join(custom_dir, "tiny2_val.csv")
+            pd.DataFrame({"encoder": ["tiny2"]}).to_csv(custom, index=False)
+            pd.DataFrame({"encoder": ["tiny2"]}).to_csv(custom_val, index=False)
+            cfg_override = resolve_scoring_config(
+                parse_cli(["--bert-scores", custom,
+                           "--bert-val-scores", custom_val]), train_only=False)
+            assert cfg_override["scores_path"] == custom
+            assert cfg_override["val_scores_path"] == custom_val
+            assert cfg_override["encoder_name"] == "tiny2"
+            ckpt = os.path.join(tmp, "ckpt.pt")
+            open(ckpt, "wb").close()
+            out_dir = os.path.join(tmp, "bundle")
+            cfg_save = resolve_scoring_config(
+                parse_cli(["--train-only", "--save-artifacts", out_dir,
+                           "--bert-model", ckpt]), train_only=True)
+            assert cfg_save["encoder_model_path"] == ckpt
+            assert not os.path.exists(out_dir), "resolution must not write artifacts"
+            missing_ckpt = os.path.join(tmp, "missing.pt")
+            _expect_cli_error(["--train-only", "--save-artifacts", out_dir,
+                               "--bert-model", missing_ckpt], True,
+                              "encoder checkpoint not found at", missing_ckpt)
+            print("  CLI encoder overrides and checkpoint guard  OK")
+
+            os.remove("scores/tiny2_oof_train.csv")
+            os.remove("scores/tiny2_val.csv")
+            missing_train = _expect_cli_error(
+                [], True, "scores/tiny2_oof_train.csv",
+                "bert_span_scorer.py --oof tiny2 --out scores/tiny2_oof_train.csv",
+                "--classic")
+            print(f"  CLI missing train table error: {missing_train[:72]}...  OK")
+            pd.DataFrame({"encoder": ["tiny2"]}).to_csv(
+                "scores/tiny2_oof_train.csv", index=False)
+            missing_val = _expect_cli_error(
+                [], False, "tiny2_val.csv", "bert_span_scorer.py --val tiny2 --out")
+            print(f"  CLI missing val table error: {missing_val[:72]}...  OK")
+        finally:
+            os.chdir(old_cwd)
 
     print("selfcheck OK")
 
@@ -1563,12 +1938,16 @@ def main(train_only: bool = False) -> None:
     for bad in ("lightgbm", "xgboost", "catboost"):
         assert bad not in sys.modules, f"{bad} must not be imported (task 4.1)"
 
-    if "--skip-selfcheck" not in sys.argv:
-        selfcheck()
+    opts = parse_cli(sys.argv[1:])
+    train_only = train_only or bool(opts[TRAIN_ONLY_FLAG])
+    cfg = resolve_scoring_config(opts, train_only)
+    save_dir = cfg["save_dir"]
+    encoder_model_path = cfg["encoder_model_path"]
+    if SKIP_SELFCHECK_FLAG not in sys.argv:
+        selfcheck(include_val_recall=(save_dir is None))
     mlflow_enabled = MLFLOW_FLAG in sys.argv
 
     train = cr.load_split("train")
-    val = cr.load_split("val")
     vocab = cr.mine_word_vocab(train)
     wp = cr.build_word_pattern(vocab)
     tp = cr.build_tail_pattern(vocab)
@@ -1606,13 +1985,16 @@ def main(train_only: bool = False) -> None:
     X_train = add_stage2(X_train, ctx_oof, dlg_oof, dialog_sizes)
     base_width = X_train.shape[1]
 
-    # optional encoder score column (classifier-bert-span-scorer, task 3.1):
-    # joined by candidate location, and only when a table is passed
+    # encoder score column on the default path; --classic omits it explicitly
     score_table, scores_path, encoder_name = None, None, None
-    if SCORES_FLAG in sys.argv:
-        scores_path = sys.argv[sys.argv.index(SCORES_FLAG) + 1]
+    if not cfg["classic"]:
+        scores_path = cfg["scores_path"]
+        encoder_name = cfg["encoder_name"]
         score_table = load_score_table(scores_path)
-        encoder_name = str(score_table.encoder.iloc[0])
+        if score_table.encoder.nunique() != 1:
+            raise AssertionError(
+                f"score table {scores_path} mixes encoders "
+                f"{sorted(score_table.encoder.unique())}")
         # task 3.3: the table must cover the candidates this process generates,
         # and its per-candidate fold must match the fold this process assigns the
         # candidate's dialog to. A dialog with no generated candidate has no
@@ -1639,6 +2021,8 @@ def main(train_only: bool = False) -> None:
         print(f"[train] joined {len(score_table)} encoder scores "
               f"({encoder_name}) from {scores_path}")
     assert X_train.shape[1] == base_width + (1 if score_table is not None else 0)
+    print(f"[train] feature matrix = {X_train.shape[1]} columns; "
+          f"encoder_score = {encoder_name or 'none'}")
 
     # task 3.1: GroupKFold(5) by chat_id -> OOF scores on the augmented matrix
     oof = np.zeros(len(X_train))
@@ -1679,15 +2063,25 @@ def main(train_only: bool = False) -> None:
     train_counts = (len(X_train), int(y_train.sum()), train.chat_id.nunique())
 
     if train_only:
+        if save_dir is not None:
+            # full-fit artifacts are built from train only; validation is never
+            # read on this path
+            context_model = fit_context_fullfit(contexts_train, y_train)
+            dialog_model = fit_dialog_prior_fullfit(dialog_texts_train, y_dialog)
+            final = fit_final_gbm(X_train, y_train)
+            manifest = save_artifact_bundle(
+                save_dir, model=final, context_model=context_model,
+                dialog_model=dialog_model, priors=priors, style_pref=style_pref,
+                vocab=vocab, feature_names=list(X_train.columns), threshold=thr,
+                encoder_name=encoder_name, encoder_model_path=encoder_model_path)
+            print(f"[artifacts] wrote bundle to {save_dir} "
+                  f"(features={len(manifest['feature_names'])}, "
+                  f"encoder={manifest['encoder']['name']}, thr={thr:.6f})")
         # development mode: OOF train signal only, val is NOT evaluated
         print("[train-only] val evaluation skipped (protocol: once, final run)")
         _log_mlflow_run(
-            params={"stage": "train-only", "n_features": X_train.shape[1],
-                    "folds": FOLDS, "gbm_max_iter": 300, "gbm_learning_rate": 0.06,
-                    "gbm_random_state": 42, "reconciliation": "narrow",
-                    "train_split": "train", "eval_split": "none",
-                    "encoder_score": encoder_name or "none",
-                    "source_change": "classifier-deal-closure"},
+            params=_run_params("train-only", X_train.shape[1], encoder_name,
+                               "train", "none"),
             metrics={"oof_train_macro_f1": oof_macro,
                      "oof_train_label_macro_f1": oof_label_macro,
                      "none_threshold": thr,
@@ -1702,23 +2096,22 @@ def main(train_only: bool = False) -> None:
         return
 
     # refit on all train, then evaluate val EXACTLY ONCE (task 4.1)
-    final = HistGradientBoostingClassifier(max_iter=300, learning_rate=0.06,
-                                           random_state=42)
-    final.fit(X_train, y_train)
+    final = fit_final_gbm(X_train, y_train)
+    val = cr.load_split("val")
     X_val, y_val, val_chats, val_spans = build_dataset(val, wp, tp, priors)
     contexts_val, dialog_texts_val, val_sizes = build_contexts(val, wp, tp)
     assert len(contexts_val) == len(X_val) and sum(val_sizes) == len(contexts_val)
     # stage-2 columns from train-fitted helpers only (tasks 2.1 + 2.2)
-    ctx_val = context_score_fullfit(contexts_train, y_train, contexts_val)
-    dlg_val = dialog_prior_fullfit(dialog_texts_train, y_dialog, dialog_texts_val)
+    context_model = fit_context_fullfit(contexts_train, y_train)
+    dialog_model = fit_dialog_prior_fullfit(dialog_texts_train, y_dialog)
+    ctx_val = apply_context_fullfit(context_model, contexts_val)
+    dlg_val = apply_dialog_prior_fullfit(dialog_model, dialog_texts_val)
     X_val = add_stage2(X_val, ctx_val, dlg_val, val_sizes)
     if score_table is not None:
         # val scores come from the full-train encoder, written by the same script
-        val_scores_path = (sys.argv[sys.argv.index(VAL_SCORES_FLAG) + 1]
-                           if VAL_SCORES_FLAG in sys.argv else
-                           os.path.join(os.path.dirname(os.path.abspath(scores_path)),
-                                        f"{encoder_name}_val.csv"))
+        val_scores_path = cfg["val_scores_path"]
         val_table = load_score_table(val_scores_path)
+        check_val_table_encoder(val_table, val_scores_path, encoder_name)
         X_val = add_encoder_score(X_val, join_scores(val, wp, tp, val_table))
         print(f"[val] joined {len(val_table)} encoder scores from {val_scores_path}")
     assert X_val.shape[1] == X_train.shape[1]
@@ -1747,12 +2140,8 @@ def main(train_only: bool = False) -> None:
     # optional mlflow tracking: one run per execution. val was already scored
     # exactly once above; logging reads those numbers (no second val pass).
     _log_mlflow_run(
-        params={"stage": "train+val", "n_features": X_train.shape[1],
-                "folds": FOLDS, "gbm_max_iter": 300, "gbm_learning_rate": 0.06,
-                "gbm_random_state": 42, "reconciliation": "narrow",
-                "train_split": "train", "eval_split": "val",
-                "encoder_score": encoder_name or "none",
-                "source_change": "classifier-deal-closure"},
+        params=_run_params("train+val", X_train.shape[1], encoder_name,
+                           "train", "val"),
         metrics={"oof_train_macro_f1": oof_macro, "val_macro_f1": val_macro,
                  "oof_train_label_macro_f1": oof_label_macro,
                  "val_label_macro_f1": val_label_macro,

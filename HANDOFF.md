@@ -33,6 +33,45 @@ proxy-era `0.7710`. MLflow run `f546a735fe2e49c3807a582f54118909` is the single
 val run for this configuration. Full record, including the comparison table:
 `openspec/changes/classifier-official-metric/measurements.md`.
 
+## Batch prediction artifacts (`classifier-batch-prediction`)
+
+`classifier.py --train-only --save-artifacts <dir>` builds a self-contained
+prediction bundle without reading validation. Rebuild the shipped tiny2 bundle
+from the existing train score table and checkpoint with:
+
+```bash
+python classifier.py --train-only \
+  --save-artifacts artifacts/tiny2-34
+
+# Encoder overrides when the table/checkpoint live elsewhere:
+#   --bert-scores <train-table> --bert-model <checkpoint>
+```
+
+The bundle holds `manifest.json` (34 ordered feature names, threshold
+`0.300221`, encoder `tiny2`, candidate vocabulary, library versions),
+`classifier.joblib` (final GBM, both full-fit TF-IDF/LR helpers, priors,
+style table), and `encoder.pt` (112 MB checkpoint). `artifacts/` is gitignored
+and regenerated when a grammar, score table, or model changes.
+
+## Encoder default path (`classifier-encoder-default`)
+
+`classifier.py` now defaults to the 34-column encoder path using
+`scores/tiny2_oof_train.csv`; the validation table is derived as
+`scores/tiny2_val.csv` and the artifact checkpoint defaults to
+`models/tiny2_fulltrain.pt`. `--classic` is the explicit 33-column fallback.
+The encoder flags are `--bert-scores`, `--bert-val-scores`, and `--bert-model`;
+the former `--scores`, `--val-scores`, and `--encoder-model` names are removed.
+If the default table is missing, the run stops with the expected path, the
+`bert_span_scorer.py` generation command, and the `--classic` alternative.
+`scores/`, `models/`, and `artifacts/` stay gitignored.
+
+Batch prediction uses the live encoder and writes the task CSV:
+
+```bash
+python predict.py --input data/test.csv --output answer.csv \
+  --artifacts artifacts/tiny2-34 --device auto
+```
+
 ## What was fixed on the way, so it is not re-discovered
 - The first version of the official sweep selected `-1.000000` with an
   unreconciled macro of `0.9315`. Cause: candidate-less dialogs were staged as

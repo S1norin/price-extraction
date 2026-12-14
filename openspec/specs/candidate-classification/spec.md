@@ -17,7 +17,7 @@ The candidate-generation module SHALL provide an export in which every candidate
 - **THEN** the per-split recall numbers are identical to the values recorded by the candidate-generation change (train 0.9810, val 0.9763)
 
 ### Requirement: Per-candidate scoring
-The classifier SHALL assign every generated candidate a score in [0, 1] interpreted as the probability that the candidate span is the dialog's acceptable price, where a candidate is labeled positive if and only if its text equals the dialog's target verbatim.
+The classifier SHALL assign every generated candidate a score in [0, 1] interpreted as the probability that the candidate span is the dialog's acceptable price, where a candidate is labeled positive if and only if its text equals the dialog's target verbatim. In its default scoring path the candidate feature record SHALL include exactly one encoder score column carrying the fine-tuned encoder's probability for that candidate's span, joined by candidate location, and that column SHALL NOT replace any existing feature column. The classifier SHALL also expose an explicit classic fallback path whose candidate feature record omits the encoder score column and whose run SHALL record the encoder score as absent.
 
 #### Scenario: Training uses train labels only
 - **WHEN** the scorer is fitted
@@ -26,6 +26,38 @@ The classifier SHALL assign every generated candidate a score in [0, 1] interpre
 #### Scenario: None-dialog candidates are all negative
 - **WHEN** a dialog's target is NONE
 - **THEN** all of its candidates carry the negative label
+
+#### Scenario: The encoder score arrives as one column
+- **WHEN** the feature matrix is assembled without the classic flag
+- **THEN** its width equals the previous column count plus one, and every candidate row carries an encoder score in [0, 1]
+
+#### Scenario: A candidate with no encoder score is refused
+- **WHEN** a candidate produced by the generator has no matching record in the score table on the default path
+- **THEN** the run stops with a message naming the missing location, rather than silently imputing a score
+
+#### Scenario: Default encoder table is resolved automatically
+- **WHEN** the classifier is run without an encoder score flag and without the classic flag
+- **THEN** it joins the shipped encoder score table and proceeds with the 34-column matrix
+
+#### Scenario: Missing default encoder table fails loudly
+- **WHEN** the default encoder score table is absent
+- **THEN** the run stops with an error naming the expected path and the command to generate it, and it does not silently fall back to the classic stack
+
+#### Scenario: Classic fallback is explicit
+- **WHEN** the classifier is run with the classic flag
+- **THEN** the encoder score column is omitted, the matrix uses the classic width, and the run records the encoder score as absent
+
+#### Scenario: Conflicting scoring flags are rejected
+- **WHEN** the classic flag is combined with an encoder score, validation-score, or model flag, or with artifact saving
+- **THEN** the run stops with an error instead of choosing a mode silently
+
+#### Scenario: Encoder path flags name the encoder score inputs
+- **WHEN** the user overrides the encoder score table, encoder validation-score table, or encoder checkpoint
+- **THEN** the command accepts `--bert-scores`, `--bert-val-scores`, and `--bert-model`, and the former `--scores`, `--val-scores`, and `--encoder-model` names are rejected
+
+#### Scenario: Artifact saving stays encoder-only
+- **WHEN** artifact saving is requested
+- **THEN** the run requires an encoder score table and an encoder checkpoint, resolves their defaults when not overridden, and produces the same 34-column self-contained bundle contract
 
 ### Requirement: Dialog-level answer selection
 The system SHALL select one answer per dialog: the candidate with the highest score if that score exceeds a single global threshold, otherwise NONE. When the highest-scoring candidate above the threshold carries no surface style counted in the distribution mined from train targets, and another above-threshold candidate normalizes to the same numeric value while carrying a counted style, the selected answer SHALL be that counted candidate's surface form (for example spaced versus glued unit abbreviations, or plain versus dotted number forms). When both candidates carry counted styles, the higher score SHALL win. The selected answer SHALL be the candidate's verbatim span text, and reconciliation SHALL NOT change the numeric value chosen or introduce any threshold.
@@ -177,3 +209,33 @@ The system SHALL compute the official per-vertical F1 on exact string match as `
 #### Scenario: NONE-NONE is neutral
 - **WHEN** both the answer and the gold target are NONE
 - **THEN** `P`, `T` and `C` are unchanged
+
+### Requirement: Encoder scores are out-of-fold on the train side
+The classifier SHALL join train-side encoder scores produced out-of-fold by dialog-grouped folds, and SHALL join validation-side encoder scores produced by the encoder fitted on all train dialogs. A single encoder model SHALL NOT supply both the train-side and the validation-side scores of one run.
+
+#### Scenario: Train-side scores are out-of-fold
+- **WHEN** the augmented train matrix is assembled
+- **THEN** each train candidate's encoder score comes from a model that trained on no dialog sharing its `chat_id`
+
+#### Scenario: Validation-side scores come from the full-train encoder
+- **WHEN** the validation matrix is assembled
+- **THEN** its encoder scores come from the encoder fitted on all train dialogs, with no validation target involved
+
+#### Scenario: Fold grouping matches the gradient-boosting folds
+- **WHEN** both fold loops run in one execution
+- **THEN** the encoder fold assignment and the gradient-boosting fold assignment use the same dialog grouping, so no dialog straddles a fold boundary in either
+
+### Requirement: Threshold and reconciliation protocol is unchanged by the encoder column
+Adding the encoder score column SHALL NOT change the single global threshold protocol, the surface-style reconciliation rule, or the verbatim span output. The threshold SHALL still be selected on out-of-fold train scores under the same protocol, and validation SHALL still be evaluated exactly once per configuration.
+
+#### Scenario: One global threshold still applies
+- **WHEN** the threshold is selected with the encoder column present
+- **THEN** one global value is chosen on out-of-fold train scores and applied to every vertical, with no per-vertical threshold introduced
+
+#### Scenario: Validation is evaluated once for the new configuration
+- **WHEN** validation is run for a configuration that includes the encoder column
+- **THEN** validation is scored exactly once with that configuration's frozen threshold, and the report prints the four per-vertical F1s, the macro-F1, and the threshold
+
+#### Scenario: Answers stay verbatim spans
+- **WHEN** an answer is produced for a dialog
+- **THEN** the answer is the verbatim text of a candidate span produced by the generator, and the encoder contributes no rewriting, normalization, or numeric substitution

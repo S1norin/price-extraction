@@ -7,3 +7,6 @@ scores/
 
 # trained encoder weights (regenerable with --val --save-model)
 models/
+
+# self-contained prediction bundles (manifest + classifier.joblib + encoder.pt)
+artifacts/

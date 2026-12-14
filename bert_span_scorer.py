@@ -18,6 +18,7 @@ that trained on it, and `data/` is read-only.
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 
@@ -230,7 +231,11 @@ def encode_dialogs(df, word_pattern, tail_pattern, encoder_name: str,
         stats.update(truncated=0, hard_trim=0, cls_fallback=0)
     for row in df.itertuples():
         text, _ = assemble_dialog(row.msgs)
-        target = str(row.target).strip()
+        raw_target = getattr(row, "target", NONE)
+        if raw_target is None or (isinstance(raw_target, float) and raw_target != raw_target):
+            target = NONE
+        else:
+            target = str(raw_target).strip()
         records = dialog_records(row.msgs, word_pattern, tail_pattern)
 
         ids, offsets = _token_pairs(tokenizer, text)
@@ -250,7 +255,8 @@ def encode_dialogs(df, word_pattern, tail_pattern, encoder_name: str,
             # message index, message-local offsets) because that is the join key;
             # only its token index is empty, so pooling falls back to [CLS]
             mapped = [remap_record(rec, trunc) for rec in records]
-            records = [(rec if m is None else m, m is None) for rec, m in zip(records, mapped)]
+            records = [(rec if m is None else m, m is not None)
+                       for rec, m in zip(records, mapped)]
         if len(ids) > cfg["max_len"]:
             # the separator re-tokenizes into more than one token, so the head
             # and tail chunks can still overrun; trim to the ceiling and let the
@@ -259,8 +265,11 @@ def encode_dialogs(df, word_pattern, tail_pattern, encoder_name: str,
             if stats is not None:
                 stats["hard_trim"] = stats.get("hard_trim", 0) + 1
             _last = offsets[-1][1] if offsets else 0
-            records = [(r, r["start"] <= ids[-1] and r["end"] <= _last)
-                       for r in records]
+            normalized = []
+            for item in records:
+                rec, intact = item if isinstance(item, tuple) else (item, True)
+                normalized.append((rec, intact and rec["end"] <= _last))
+            records = normalized
 
         spans = []
         for item in records:
@@ -692,6 +701,48 @@ def load_model(encoder: str, path: str, device):
     return model
 
 
+def resolve_device(device: str | None = None) -> str:
+    """Resolve auto/cpu/cuda to a usable torch device string."""
+    import torch
+
+    if device in (None, "auto"):
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    if device not in ("cpu", "cuda"):
+        raise ValueError(f"unknown device {device!r}; expected auto, cpu or cuda")
+    if device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("device 'cuda' requested but CUDA is not available")
+    return device
+
+
+def score_dialogs(df, word_pattern, tail_pattern, encoder: str,
+                  model_path: str | None = None, device: str | None = None,
+                  max_width: int = 2048, fold: int = -1,
+                  log=print, split_label: str | None = None,
+                  model=None) -> list[dict]:
+    """Score one in-memory dialog DataFrame without writing a score table.
+
+    The checkpoint is loaded once (or a pre-loaded model is reused), the
+    selected device is resolved (CUDA when available or CPU otherwise), and
+    each dialog is encoded in one pass. The returned rows keep the score-table
+    column names so callers can join them by candidate location.
+    """
+    resolved = resolve_device(device)
+    stats: dict = {}
+    examples = encode_dialogs(df, word_pattern, tail_pattern, encoder, stats,
+                              max_width=max_width if resolved == "cuda" else None)
+    if log:
+        label = split_label if split_label is not None else "memory"
+        log(f"[score] encoder={encoder} split={label} device={resolved} "
+            f"dialogs={len(examples)} candidates={sum(len(e['spans']) for e in examples)} "
+            f"truncated={stats['truncated']} cls_fallback={stats['cls_fallback']}")
+    if model is None:
+        if not model_path:
+            raise ValueError("score_dialogs needs model_path or a loaded model")
+        model = load_model(encoder, model_path, resolved)
+    return score_examples(model, examples, resolved, fold, encoder,
+                          max_width if resolved == "cuda" else None)
+
+
 def score_split(encoder: str, split: str, out_path: str, model_path: str,
                 device: str | None = None, max_width: int = 2048,
                 fold: int = -1, log=print) -> list[dict]:
@@ -700,23 +751,72 @@ def score_split(encoder: str, split: str, out_path: str, model_path: str,
     Used for the val table and for the test split. No target from the scored
     split reaches the encoder, which was fitted before this call.
     """
-    import torch
-
-    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     _, wp, tp = load_patterns()
     df = cr.load_split(split)
-    stats: dict = {}
-    examples = encode_dialogs(df, wp, tp, encoder, stats,
-                              max_width=max_width if device == "cuda" else None)
-    log(f"[score] encoder={encoder} split={split} device={device} "
-        f"dialogs={len(examples)} candidates={sum(len(e['spans']) for e in examples)} "
-        f"truncated={stats['truncated']} cls_fallback={stats['cls_fallback']}")
-    model = load_model(encoder, model_path, device)
-    rows = score_examples(model, examples, device, fold, encoder,
-                          max_width if device == "cuda" else None)
+    rows = score_dialogs(df, wp, tp, encoder, model_path, device=device,
+                         max_width=max_width, fold=fold, log=log,
+                         split_label=split)
     write_table(rows, out_path)
     log(f"[score] wrote {len(rows)} rows to {out_path}")
     return rows
+
+
+PARITY_SAMPLE = 10
+PARITY_TOLERANCE = 1e-4
+
+
+def parity_check(encoder: str = "tiny2",
+                 model_path: str = "models/tiny2_fulltrain.pt",
+                 table_path: str = "scores/tiny2_val.csv",
+                 sample: int = PARITY_SAMPLE,
+                 device: str | None = None,
+                 tolerance: float = PARITY_TOLERANCE,
+                 log=print) -> float:
+    """Compare live encoder scoring against the existing offline val table.
+
+    Loads only the unlabeled columns of the validation sample, scores a small
+    fixed set of dialogs live, and compares each candidate against its table
+    row. No target, threshold, or metric evaluation is involved.
+    """
+    import pandas as pd
+
+    _, wp, tp = load_patterns()
+    raw = pd.read_csv("data/val.csv", dtype={"chat_id": str},
+                      usecols=["chat_id", "vertical", "payload"])
+    raw["msgs"] = raw["payload"].map(json.loads)
+    sample_df = raw.head(sample)
+    rows = score_dialogs(sample_df, wp, tp, encoder, model_path,
+                         device=device, fold=-1, log=log,
+                         split_label=f"parity-val-head{sample}")
+    table = pd.read_csv(table_path, dtype={"chat_id": str})
+    sample_ids = {str(c) for c in sample_df.chat_id}
+    table = table[table.chat_id.astype(str).isin(sample_ids)]
+    lookup = {
+        (str(r.chat_id), int(r.msg_index), int(r.span_start), int(r.span_end)): float(r.score)
+        for r in table.itertuples()
+    }
+    live_keys = set()
+    diffs = []
+    for r in rows:
+        key = (str(r["chat_id"]), int(r["msg_index"]),
+               int(r["span_start"]), int(r["span_end"]))
+        live_keys.add(key)
+        if key not in lookup:
+            raise AssertionError(f"parity live row missing from {table_path}: {key}")
+        diffs.append(abs(float(r["score"]) - lookup[key]))
+    extra = sorted(set(lookup) - live_keys)
+    if extra:
+        raise AssertionError(
+            f"offline table {table_path} has {len(extra)} extra row(s) not scored live: "
+            f"{extra[:3]}")
+    max_diff = max(diffs) if diffs else 0.0
+    print(f"[parity] encoder={encoder} dialogs={len(sample_df)} rows={len(rows)} "
+          f"max_abs_diff={max_diff:.8f} tolerance={tolerance:g} -> "
+          f"{'OK' if max_diff <= tolerance else 'FAIL'}")
+    assert diffs, "parity sample produced no candidate rows"
+    assert max_diff <= tolerance, (
+        f"live encoder scores differ from {table_path} by {max_diff:.8f} > {tolerance:g}")
+    return max_diff
 
 
 def score_val(encoder: str, out_path: str, epochs: int = 3, lr: float = 3e-5,
@@ -845,6 +945,74 @@ def selfcheck() -> None:
           "offsets that resolve, and a span across the dropped middle is "
           "refused instead of mis-scored")
 
+    # 1.3b encode_dialogs with truncation: kept spans keep token indices, a
+    # dropped-middle span falls back to [CLS], and hard trim does not crash.
+    import types
+
+    import pandas as pd
+
+    class _FakeTok:
+        sep_tokens = 1
+
+        def __call__(self, text, add_special_tokens=False,
+                     return_offsets_mapping=True):
+            ids, offs = [], []
+            pos = 0
+            for chunk in re.split(r"(\[SEP\])", text):
+                if not chunk:
+                    continue
+                if chunk == TRUNC_MARK:
+                    start = text.index(chunk, pos)
+                    for _ in range(self.sep_tokens):
+                        ids.append(1)
+                        offs.append((start, start + len(chunk)))
+                    pos = start + len(chunk)
+                else:
+                    for m in re.finditer(r"\S+", chunk):
+                        ids.append(2)
+                        offs.append((pos + m.start(), pos + m.end()))
+                    pos += len(chunk)
+            return {"input_ids": ids, "offset_mapping": offs}
+
+    class _FakeAutoTokenizer:
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            return _FakeTok()
+
+    msgs = [{"side": False, "text": "x"} for _ in range(3000)]
+    msgs[0]["text"] = "1000"
+    msgs[2200]["text"] = "2000"
+    msgs[2999]["text"] = "3000"
+    long_df = pd.DataFrame({"chat_id": ["1"], "vertical": ["Goods"],
+                            "msgs": [msgs]})
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.AutoTokenizer = _FakeAutoTokenizer
+    saved_transformers = sys.modules.get("transformers")
+    sys.modules["transformers"] = fake_transformers
+    try:
+        stats = {}
+        examples = encode_dialogs(long_df, wp, tp, "tiny2", stats)
+        assert stats["truncated"] == 1 and stats["hard_trim"] == 0, stats
+        by_span = {rec["span"]: len(idx) for rec, idx, _ in examples[0]["spans"]}
+        assert by_span["1000"] > 0 and by_span["3000"] > 0, by_span
+        assert by_span["2000"] == 0, by_span
+        assert stats["cls_fallback"] == 1, stats
+
+        _FakeTok.sep_tokens = 200
+        stats_trim = {}
+        trimmed = encode_dialogs(long_df, wp, tp, "tiny2", stats_trim)
+        assert stats_trim["truncated"] == 1 and stats_trim["hard_trim"] == 1, stats_trim
+        trimmed_by_span = {rec["span"]: len(idx)
+                           for rec, idx, _ in trimmed[0]["spans"]}
+        assert trimmed_by_span["1000"] > 0, trimmed_by_span
+    finally:
+        if saved_transformers is None:
+            sys.modules.pop("transformers", None)
+        else:
+            sys.modules["transformers"] = saved_transformers
+    print("[selfcheck 1.3b] truncated dialogs keep head/tail token indices, "
+          "dropped spans fall back to [CLS], and hard trim survives")
+
     # 1.4 fold map: disjoint, complete, and val never used for train scoring
     train = cr.load_split("train")
     val = cr.load_split("val")
@@ -866,6 +1034,16 @@ def selfcheck() -> None:
 def main() -> None:
     if "--selfcheck" in sys.argv:
         selfcheck()
+        return
+
+    if "--parity-check" in sys.argv:
+        parity_check(
+            encoder=_opt("--encoder", "tiny2", str),
+            model_path=_opt("--model", "models/tiny2_fulltrain.pt", str),
+            table_path=_opt("--parity-table", "scores/tiny2_val.csv", str),
+            sample=_opt("--sample", PARITY_SAMPLE, int),
+            device=_opt("--device", None, str) or None,
+            tolerance=_opt("--tolerance", PARITY_TOLERANCE, float))
         return
 
     train, wp, tp = load_patterns()
