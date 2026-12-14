@@ -1,6 +1,41 @@
-# HANDOFF — official Stepik metric is now the objective, val 0.8210
+# HANDOFF — corrected tiny2 score tables, val 0.8169 (commit 877e441)
 
-## Where this stands (2026-12-14 16:05)
+## Current state (2026-12-14 22:00, commit 877e441)
+The BERT truncation bug is fixed and both tiny2 score tables were regenerated
+with the corrected code. `bert_span_scorer.encode_dialogs` had an inverted
+`intact` flag: kept head/tail spans lost their token indices (all fell back to
+`[CLS]`) and dropped-middle spans got bogus overlap indices. The hard-trim
+branch also crashed on tuple records. Both bugs are fixed, with a selfcheck
+fixture at `[selfcheck 1.3b]`. The val join now rejects a score table whose
+encoder differs from the train table (`check_val_table_encoder`).
+
+| quantity | OOF train | val |
+|---|---|---|
+| selected threshold (frozen) | 0.300221 -> 0.260626 | 0.260626 |
+| official macro-F1 | **0.8236** | **0.8169** |
+| Goods | 0.8919 | 0.9151 |
+| Transport | 0.8934 | 0.9091 |
+| Realty | 0.8390 | 0.8328 |
+| Services | 0.6701 | 0.6105 |
+| label-average macro (diagnostic) | 0.7725 | 0.8032 |
+
+MLflow run `aff24882762a43998314eea6f38e62a5` is the single val run for this
+corrected configuration, evaluated once at clean commit `877e441`. Val is now
+spent for this configuration: do not run it again. Val dropped 0.8210 ->
+0.8169 compared with the buggy tables; OOF rose 0.8218 -> 0.8236. The corrected
+val is 0.0001 below the public non-BERT reference 0.817.
+
+Regenerated artifacts: `scores/tiny2_oof_train.csv` (39,294 rows, 8
+`n_span_tokens=0`), `scores/tiny2_val.csv` (6,405 rows, 16 zero-token rows,
+including 16 of 27 for chat `98657370683`), `models/tiny2_fulltrain.pt`, and
+`artifacts/tiny2-34` (threshold `0.260626`). Parity check passed with
+`max_abs_diff=0.00000012`. `answer.csv` was refreshed (3,349 rows, 105 answers
+changed versus the old bundle).
+
+The record below is the superseded pre-fix state; its 0.8210 val number came
+from the buggy score tables.
+
+## Superseded record: official Stepik metric (2026-12-14 16:05)
 The OpenSpec change `classifier-official-metric` is implemented, measured,
 confirmed by its one validation run, synced into
 `openspec/specs/candidate-classification/spec.md`, and archived under
@@ -48,7 +83,7 @@ python classifier.py --train-only \
 ```
 
 The bundle holds `manifest.json` (34 ordered feature names, threshold
-`0.300221`, encoder `tiny2`, candidate vocabulary, library versions),
+`0.260626` after the truncation fix, encoder `tiny2`, candidate vocabulary, library versions),
 `classifier.joblib` (final GBM, both full-fit TF-IDF/LR helpers, priors,
 style table), and `encoder.pt` (112 MB checkpoint). `artifacts/` is gitignored
 and regenerated when a grammar, score table, or model changes.
@@ -89,12 +124,19 @@ python predict.py --input data/test.csv --output answer.csv \
 
 ## What is next
 
-1. `classifier-bert-span-scorer` task `4.2` (modernbert OOF table) is still
-   unmeasured; the GPU was idle at 15:32 (24.5 GB card, 1 MiB used) and the run
-   needs about 20 GB. Task `4.3` is effectively satisfied by the tiny2 val run,
-   and `4.5` does not fire because `0.8002` beats `0.7529`. Any encoder
-   comparison should now be reported under the official metric.
-2. `source_change` in the MLflow params and tags still says
+1. Val is spent for the corrected tiny2 configuration. Do not evaluate val
+   again to chase the 0.8169 result; any new configuration needs a fresh
+   protocol decision.
+2. `classifier-bert-span-scorer` task `4.2` (modernbert OOF table) is still
+   unmeasured. Any encoder comparison should now be reported under the
+   official metric with the corrected truncation code. Colab was unavailable
+   on 2026-12-14 (0.00 compute units, HTTP 503 on assign); the local GPU had
+   about 5.4 GB free beside llama-server, enough for tiny2.
+3. Optional refactor: extract one base-row builder shared by
+   `classifier.py` and `predict.py`, and centralize the expected feature list
+   and encoder registry. It must reproduce threshold `0.260626` and OOF
+   `0.8236` before being kept.
+4. `source_change` in the MLflow params and tags still says
    `classifier-deal-closure` in every run; it has been stale since the
    cross-candidate change. It is unrelated to the metric work and was left
    untouched.
