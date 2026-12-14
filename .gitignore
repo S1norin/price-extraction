@@ -2,3 +2,8 @@ __pycache__/
 *.pyc
 .ipynb_checkpoints/
 *.zip
+# BERT span-scorer score tables (regenerable from bert_span_scorer.py)
+scores/
+
+# trained encoder weights (regenerable with --val --save-model)
+models/

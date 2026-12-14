@@ -6,7 +6,10 @@ answer per dialog, and apply a single global NONE threshold tuned on
 out-of-fold train scores. See openspec/changes/classifier-classic-stack/
 for the contract. The classifier-tfidf-stage2 change appends two
 leakage-free TF-IDF feature columns (context_score, dialog_prior) to the
-hand-crafted matrix; see openspec/changes/classifier-tfidf-stage2/.
+hand-crafted matrix; see openspec/changes/classifier-tfidf-stage2/. The
+classifier-deal-closure change appends seven negotiation-outcome columns
+and reconciles same-value surface variants at answer selection; see
+openspec/changes/classifier-deal-closure/.
 
 Constraints honored (design.md): scikit-learn only, CPU only, every mined
 statistic comes from train targets only, validation is evaluated exactly
@@ -15,8 +18,11 @@ reference solutions are used; all vocabularies are hand-written from this
 project's own EDA taxonomy or mined from train.
 """
 
+import json
 import math
+import os
 import re
+import subprocess
 import sys
 
 import numpy as np
@@ -66,6 +72,24 @@ REJECT_WORDS = ["дорого", "дороговато", "нет", "не отда
 ACCEPT_WORDS = ["давай", "ок", "окей", "соглас", "договор", "уговор",
                 "по рукам", "беру", "иду на"]
 
+# Deal-closure / negotiation-outcome vocabulary (classifier-deal-closure design
+# decision 2: hand-written from this project's own autopsy of the Services false
+# prices, never taken from the public reference solutions).
+# Hesitation markers that end a price-shopping dialog without a deal.
+HESITATION_WORDS = ["подумаю", "подумаем", "передумаю", "посмотрю",
+                    "подосмотрю", "извините", "спасибо"]
+# Retelling markers: the number belongs to somebody else's deal.
+RETOLD_WORDS = ["нашёл", "нашел", "у другого", "один написал",
+                "говорили", "по объявлениям"]
+# Dimension flanks ('120х90') and glued measure units ('35 кг', '10см').
+DIM_SEPARATOR = re.compile(r"\d\s*[хx×]\s*\d")
+MEASURE_UNITS = ("мм", "см", "кг", "мл", "м", "л")   # longest first
+# Clock-like span: '17:30', '17.30', '17 30' (validated by _is_clock_like).
+TIME_SPAN = re.compile(r"^(\d{1,2})([:.\s])(\d{2})$")
+COLON_TIME = re.compile(r":\d{2}")
+# A Latin letter glued to the span ('a315') or one word before it ('acer a315').
+LATIN_PRECEDES = re.compile(r"[A-Za-z]\s?$")
+
 # Unit multipliers (design decision 2 / task 2.1): thousand family = 1e3,
 # million family = 1e6. 'млрд' is kept in the million family per the task
 # spec grouping ('млн/млрд = 1e6'); Russian billion-scale prices are rare
@@ -96,6 +120,58 @@ FEATURES = [
 
 # stage-2 (classifier-tfidf-stage2) appended columns, design decisions 1-2
 STAGE2_FEATURES = ["context_score", "dialog_prior"]
+
+# deal-closure (classifier-deal-closure) appended columns, design decision 1
+DEAL_FEATURES = ["value_in_question", "dimension_adjacent", "time_slot",
+                 "model_number", "no_buyer_ack", "ends_in_hesitation",
+                 "third_party_quote"]
+
+# The deal-closure columns are part of the hand-crafted matrix built by
+# dialog_features, so they extend FEATURES (22 base names -> 29).
+FEATURES = FEATURES + DEAL_FEATURES
+
+
+# --------------------------------------------- surface-style preference (2.1)
+
+# Surface-style patterns over target strings (classifier-deal-closure design
+# decision 3). Counts are mined from train targets only and drive the tie
+# reconciliation inside answer selection; they never rewrite a numeric value.
+STYLE_PATTERNS = [
+    # spaced vs glued unit abbreviations ('500 тыс' vs '500тыс')
+    ("spaced_unit", re.compile(r"\d\s+(?:тыс|тысяч|тысящ|тыща|млн|млрд|руб|р|к|т)\b")),
+    ("glued_unit", re.compile(r"\d(?:тыс|тысяч|тысящ|тыща|млн|млрд|руб|р|к|т)\b")),
+    # dotted vs plain digit grouping ('380.000' vs '380000')
+    ("dotted_grouping", re.compile(r"\d{1,3}(?:\.\d{3})+")),
+    ("plain_grouping", re.compile(r"(?<![\d.])\d{4,}(?![\d.])")),
+    # a dot trailing the digits ('2.350.'), a decimal comma ('12,5')
+    ("trailing_dot", re.compile(r"\d\.(?=\s|$)")),
+    ("decimal_comma", re.compile(r"\d+,\d+")),
+    # word written before the number ('тысяч 5')
+    ("reversed_word_number",
+     re.compile(r"(?<![\d.])(?:тысяч|тыс|тыщ|млн|млрд|рубл|руб|р)\s+\d")),
+    # trailing currency ('1000 руб', '25000р', '5000\u20bd')
+    ("currency_suffix", re.compile(r"\d\s*(?:руб|рубл|р\.|₽|\$|€|доллар|евро)")),
+]
+
+
+def mine_style_preference(train_df: pd.DataFrame) -> dict:
+    """Pattern counts over priced train targets only (task 2.1 leak constraint):
+    style name -> how many train targets show that surface style."""
+    counts = {name: 0 for name, _ in STYLE_PATTERNS}
+    for row in train_df.itertuples():
+        if row.target == NONE:
+            continue
+        text = str(row.target).strip()
+        for name, pat in STYLE_PATTERNS:
+            if pat.search(text):
+                counts[name] += 1
+    return counts
+
+
+def style_strength(span: str, pref: dict) -> int:
+    """Total mined train count of the styles this surface form matches; 0 when
+    it matches no counted pattern, so a counted form beats an uncounted one."""
+    return sum(pref.get(name, 0) for name, pat in STYLE_PATTERNS if pat.search(span))
 
 
 # ---------------------------------------------------------- numeric semantics
@@ -319,6 +395,80 @@ def add_stage2(X: pd.DataFrame, ctx_scores: np.ndarray,
     ], axis=1)
 
 
+# ------------------------------------------------- encoder score-table join
+
+# Optional integration (classifier-bert-span-scorer): `--scores <table>` joins a
+# BERT span-scorer table into one extra per-candidate column. The table is a
+# plain CSV written by `bert_span_scorer.py`, so this module keeps importing
+# nothing from torch or transformers and the no-lightgbm/xgboost/catboost
+# assertion still holds. Without the flag the matrix stays at its shipped width.
+SCORES_FLAG = "--scores"
+VAL_SCORES_FLAG = "--val-scores"
+SCORE_COLUMN = "encoder_score"
+
+
+class MissingScoreError(RuntimeError):
+    """A generated candidate has no record in the score table."""
+
+
+def load_score_table(path: str) -> pd.DataFrame:
+    """Read one score table and check the columns the join needs."""
+    table = pd.read_csv(path)
+    need = {"chat_id", "msg_index", "span_start", "span_end", "score", "fold",
+            "encoder"}
+    missing = need - set(table.columns)
+    assert not missing, f"{path} is missing column(s) {sorted(missing)}"
+    return table
+
+
+def dialog_fold_map(chat_ids, n_splits: int = FOLDS) -> dict:
+    """chat_id -> fold index over the unique ids in the order they appear.
+
+    Same construction as the one the scorer exports with, so a table produced by
+    a different fold set fails the equality assertion instead of silently mixing
+    scores from models that saw the dialog (design decision 5).
+    """
+    uniq = list(dict.fromkeys(str(c) for c in chat_ids))
+    idx = np.arange(len(uniq))
+    splitter = GroupKFold(n_splits=min(n_splits, len(uniq)))
+    out: dict = {}
+    for fold, (_, test) in enumerate(splitter.split(idx, groups=np.array(uniq))):
+        for i in test:
+            out[uniq[i]] = fold
+    return out
+
+
+def join_scores(df: pd.DataFrame, word_pattern, tail_pattern,
+                table: pd.DataFrame) -> np.ndarray:
+    """One score per generated candidate, row-aligned with `build_dataset`.
+
+    Rows are looked up by candidate location, not by position, so a table written
+    in a different order still joins correctly. A candidate with no record stops
+    the run naming its location rather than being imputed.
+    """
+    index = {(int(r.chat_id), int(r.msg_index), int(r.span_start), int(r.span_end)):
+             float(r.score) for r in table.itertuples()}
+    scores: list[float] = []
+    for row in df.itertuples():
+        for span, msg_index, start, end in cr.dialog_candidates_pos(
+                row.msgs, word_pattern, tail_pattern):
+            key = (int(row.chat_id), int(msg_index), int(start), int(end))
+            if key not in index:
+                raise MissingScoreError(
+                    f"no score-table record for chat_id {row.chat_id} at message "
+                    f"{msg_index}, offsets {start}-{end} (span {span!r}); the "
+                    f"table is stale or was written for another split")
+            scores.append(index[key])
+    return np.asarray(scores, dtype=float)
+
+
+def add_encoder_score(X: pd.DataFrame, scores: np.ndarray) -> pd.DataFrame:
+    """Append the joined per-candidate column, keeping rows aligned with y."""
+    return pd.concat([X.reset_index(drop=True),
+                      pd.DataFrame({SCORE_COLUMN: np.asarray(scores, dtype=float)})],
+                     axis=1)
+
+
 # ------------------------------------------------------------ lexical frames
 
 def _any_word(window: str, words: list) -> int:
@@ -342,7 +492,216 @@ def frame_features(msg_text: str, s: int, e: int) -> dict:
     }
 
 
-# ------------------------------------------------------- dialog structure
+# --------------------------------------------------------- mlflow tracking
+
+# Optional integration (classifier-deal-closure follow-up): `--mlflow` on the
+# command line records one run per `python classifier.py` execution in the
+# machine's tracking store. mlflow is imported lazily and only when the flag
+# is passed, so classifier.py keeps its sklearn-only runtime and the
+# no-lightgbm/xgboost/catboost assertion still passes on machines without it.
+MLFLOW_EXPERIMENT = "avito-price-classifier"
+MLFLOW_FLAG = "--mlflow"
+
+
+def _mlflow_creds() -> dict:
+    """Tracking URI + basic-auth for this machine's MLflow store.
+
+    Precedence: environment variables first, then the mlflow MCP server block in
+    ~/.config/mcp/mcp.json (pi's own config, which is where the token lives).
+    Nothing is written into the repo or git history."""
+    uri = os.environ.get("MLFLOW_TRACKING_URI")
+    user = os.environ.get("MLFLOW_TRACKING_USERNAME")
+    password = os.environ.get("MLFLOW_TRACKING_PASSWORD")
+    if uri and user and password:
+        return {"uri": uri, "user": user, "password": password}
+    try:
+        cfg = json.load(open(os.path.expanduser("~/.config/mcp/mcp.json")))
+        env = (cfg.get("mcpServers") or {}).get("mlflow", {}).get("env", {})
+    except Exception:
+        env = {}
+    return {"uri": env.get("MLFLOW_TRACKING_URI", uri or ""),
+            "user": env.get("MLFLOW_TRACKING_USERNAME", user or ""),
+            "password": env.get("MLFLOW_TRACKING_PASSWORD", password or "")}
+
+
+def _log_mlflow_run(params: dict, metrics: dict, tags: dict, summary: str) -> bool:
+    """Log one classifier run if `--mlflow` was passed and mlflow is importable.
+
+    Returns True when a run was created. Never raises: a missing flag, an
+    unreachable store, or an unimportable mlflow only prints one line and the
+    pipeline result is untouched."""
+    if MLFLOW_FLAG not in sys.argv:
+        return False
+    try:
+        import mlflow
+    except Exception as e:
+        print(f"[mlflow] not available on this machine ({e}); run not logged")
+        return False
+    creds = _mlflow_creds()
+    if not creds["uri"]:
+        print("[mlflow] no tracking URI (env or ~/.config/mcp/mcp.json); run not logged")
+        return False
+    mlflow.set_tracking_uri(creds["uri"])
+    if creds["user"]:
+        os.environ.setdefault("MLFLOW_TRACKING_USERNAME", creds["user"])
+    if creds["password"]:
+        os.environ.setdefault("MLFLOW_TRACKING_PASSWORD", creds["password"])
+    try:
+        mlflow.set_experiment(MLFLOW_EXPERIMENT)
+    except Exception as e:
+        print(f"[mlflow] experiment {MLFLOW_EXPERIMENT!r} unreachable ({e}); run not logged")
+        return False
+    try:
+        git_sha = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True,
+                                text=True, cwd=os.path.dirname(__file__) or ".")
+        sha = git_sha.stdout.strip() or "unknown"
+        dirty = bool(subprocess.run(["git", "status", "--porcelain"], capture_output=True,
+                                   text=True, cwd=os.path.dirname(__file__) or ".").stdout.strip())
+        tags = {**tags, "git_sha": sha, "git_dirty": str(dirty)}
+        with mlflow.start_run(run_name=params.get("run_name")) as run:
+            mlflow.log_params(params)
+            mlflow.log_metrics(metrics)
+            mlflow.set_tags(tags)
+            mlflow.log_text(summary, "run_summary.txt")
+        print(f"[mlflow] logged run {run.info.run_id} to experiment {MLFLOW_EXPERIMENT}")
+        return True
+    except Exception as e:
+        print(f"[mlflow] logging failed ({e}); run result untouched")
+        return False
+
+
+def _eval_rows(dialog_scores: dict, gold: dict, verticals: dict, thr: float,
+               style_pref: dict = None) -> list:
+    """(vertical, gold, pred) rows for a scored candidate dict at `thr`.
+
+    Shared by the OOF train signal (train-only path) and the val evaluation
+    (final path); both use the same exact string-match rule."""
+    answers = pick_answers(dialog_scores, thr, style_pref)
+    return [(verticals[c], gold[c], answers[c]) for c in gold]
+
+
+def _oof_per_vertical(dialog_scores: dict, gold: dict, verticals: dict, thr: float,
+                      style_pref: dict = None) -> tuple:
+    """OOF macro-F1 plus per-vertical F1s (the same string-match F1 as val)."""
+    rows = _eval_rows(dialog_scores, gold, verticals, thr, style_pref)
+    f1s, macro = macro_f1_by_vertical(rows)
+    return f1s, macro
+
+
+def _run_log_text(thr: float, oof_f1s: dict, oof_macro: float,
+                  val_f1s: dict = None, val_macro: float = None,
+                  train_counts: tuple = None) -> str:
+    """Artifact text for the mlflow run: the same numbers the prints carry."""
+    lines = [f"global NONE threshold: {thr:.6f}",
+             f"OOF train macro-F1: {oof_macro:.4f}"]
+    if train_counts:
+        lines.append(f"train candidates/positives/dialogs: {train_counts[0]}/"
+                     f"{train_counts[1]}/{train_counts[2]}")
+    lines.append("OOF train per-vertical F1: " + " ".join(
+        f"{v}={oof_f1s[v]:.4f}" for v in VERTICALS))
+    if val_f1s is not None and val_macro is not None:
+        lines.append(f"val macro-F1: {val_macro:.4f} (evaluated once, frozen threshold)")
+        lines.append("val per-vertical F1: " + " ".join(
+            f"{v}={val_f1s[v]:.4f}" for v in VERTICALS))
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------- deal-closure signals
+
+# Which turn's question mark counts for value_in_question. The change's open
+# question (candidate's own turn only vs. also the preceding seller turn) is
+# settled by the OOF train run; "own" is the shipped default.
+QUESTION_SCOPE = "own"
+
+
+def _is_terminator(text: str, i: int) -> bool:
+    """A newline, or . ! ? that is not a decimal point: a dot only separates
+    clauses when it is followed by a space, an uppercase-free gap or the end of
+    the message, so '380.000' and '17.30' stay inside one clause."""
+    c = text[i]
+    if c == "\n":
+        return True
+    if c in ".!?":
+        nxt = text[i + 1] if i + 1 < len(text) else ""
+        return not (c == "." and nxt.isdigit())
+    return False
+
+
+def _clause(text: str, s: int, e: int) -> str:
+    """The clause holding the span: the text from the previous sentence
+    terminator up to and including the next one, so the span keeps its own
+    question mark."""
+    lo = 0
+    for i in range(s - 1, -1, -1):
+        if _is_terminator(text, i):
+            lo = i + 1
+            break
+    hi = len(text)
+    for i in range(e, len(text)):
+        if _is_terminator(text, i):
+            hi = i + 1
+            break
+    return text[lo:hi]
+
+
+def _preceding_seller_text(msgs: list, texts: list, mi: int) -> str:
+    """Text of the nearest seller message before msg index mi ('' if none)."""
+    for j in range(mi - 1, -1, -1):
+        if msgs[j].get("side") is True:
+            return texts[j]
+    return ""
+
+
+def value_in_question(msgs: list, texts: list, mi: int, s: int, e: int) -> int:
+    """1 when the candidate value sits in a question-framed clause (the
+    price-shopping signature); QUESTION_SCOPE decides whose turn counts."""
+    clause = _clause(texts[mi], s, e).lower()
+    own = int("?" in clause or "\uff1f" in clause)
+    if QUESTION_SCOPE == "own":
+        return own
+    seller = int("?" in _preceding_seller_text(msgs, texts, mi).lower())
+    return seller if QUESTION_SCOPE == "seller" else own | seller
+
+
+def dimension_adjacent(text: str, s: int, e: int) -> int:
+    """1 when the span is flanked by a dimension pattern ('120х90') inside a
+    +/-6-char window or by a measure unit glued right after it ('35 кг')."""
+    if DIM_SEPARATOR.search(text[max(0, s - 6): min(len(text), e + 6)]):
+        return 1
+    right = text[e:e + 4].lower()
+    for unit in MEASURE_UNITS:
+        if right.startswith(unit):
+            rest = right[len(unit):]
+            if not rest or not rest[0].isalpha():
+                return 1
+    return 0
+
+
+def _is_clock_like(span: str) -> bool:
+    """True for 'H:MM'/'H.MM'/'HH MM' with a plausible hour and minutes; this
+    keeps plain prices like '2 700' out of the time-slot family."""
+    m = TIME_SPAN.match(span.strip())
+    if not m:
+        return False
+    return int(m.group(1)) <= 24 and int(m.group(3)) <= 59
+
+
+def time_slot(text: str, s: int, e: int) -> int:
+    """1 when the span is itself a clock pattern ('17:30', '17 30') or is a
+    1-2 digit number immediately followed by ':MM'."""
+    span = text[s:e]
+    if _is_clock_like(span):
+        return 1
+    colon_adjacent = bool(COLON_TIME.match(text[e:e + 3])) and \
+        bool(re.fullmatch(r"\d{1,2}", span.strip()))
+    return int(colon_adjacent)
+
+
+def model_number(text: str, s: int, e: int) -> int:
+    """1 when a Latin letter is glued to the span ('a315') or ends the word
+    just before it ('acer a315'): device-model fragments, not prices."""
+    return int(bool(LATIN_PRECEDES.search(text[max(0, s - 12):s])))
+
 
 def _seller_numeric_values(text: str) -> set:
     """Normalized values of every digit run in a seller message."""
@@ -358,7 +717,53 @@ def _value_matches(a: float, b: float) -> bool:
     return a == b or abs(a - b) <= 1e-6 * max(abs(a), abs(b), 1.0)
 
 
-def dialog_features(msgs: list, cands: list, prior: float) -> list:
+ACCEPT_PATTERNS = tuple(
+    re.compile(r"(?<![\w])" + re.escape(w) + (r"(?![\w])" if len(w) <= 3 else ""))
+    for w in ACCEPT_WORDS)
+
+
+def _has_accept(text_low: str) -> bool:
+    """True when a message carries an acceptance word (word-aware match:
+    bare substring matching would read the 'ок' inside 'покупала' as
+    agreement)."""
+    return any(p.search(text_low) for p in ACCEPT_PATTERNS)
+
+
+def _accept_after(msgs: list, texts: list, i: int) -> int:
+    """1 when any later message carries an acceptance word (a deal-closure
+    signal: the seller's quote was acknowledged)."""
+    for j in range(i + 1, len(msgs)):
+        if _has_accept(texts[j].lower()):
+            return 1
+    return 0
+
+
+def dialog_deal_structure(msgs: list, texts: list) -> tuple:
+    """Dialog-level negotiation state shared by one dialog's candidates.
+
+    Returns (no_buyer_ack, hesitation_at_end, accept_suffix): no_buyer_ack is 1
+    when the last seller message carrying a number was never acknowledged by a
+    later buyer message; hesitation_at_end is 1 when the last buyer message
+    carries a hesitation marker; accept_suffix[i] is 1 when some message after
+    msg index i carries an acceptance word.
+    """
+    buyer_idx = [j for j, m in enumerate(msgs) if m.get("side") is not True]
+    last_buyer = texts[buyer_idx[-1]].lower() if buyer_idx else ""
+    hesitation = int(any(w in last_buyer for w in HESITATION_WORDS))
+    # (hesitation markers are long enough that a plain substring test is safe)
+
+    last_quote = -1
+    for j, m in enumerate(msgs):
+        if m.get("side") is True and _seller_numeric_values(texts[j]):
+            last_quote = j
+    no_ack = int(last_quote >= 0 and not _accept_after(msgs, texts, last_quote))
+    accept_suffix = [_accept_after(msgs, texts, i) for i in range(len(msgs))]
+
+    return no_ack, hesitation, accept_suffix
+
+
+def dialog_features(msgs: list, cands: list, prior: float,
+                    word_pattern=None) -> list:
     """Feature dicts for one dialog's candidates (tasks 2.3 + 2.4).
 
     cands: list of (span, msg_index, span_start, span_end) from
@@ -383,6 +788,8 @@ def dialog_features(msgs: list, cands: list, prior: float) -> list:
         if v is None or not prior or prior <= 0:
             return np.nan
         return math.log10(v) - math.log10(prior)
+
+    no_buyer_ack, hesitation, accept_suffix = dialog_deal_structure(msgs, texts)
 
     feats = []
     for idx, (span, mi, s, e) in enumerate(cands):
@@ -464,6 +871,15 @@ def dialog_features(msgs: list, cands: list, prior: float) -> list:
             "is_dialog_max": is_max,
             "log_scale_gap": scale_gap,
             "msg_pos_frac": mi / (n_msgs - 1) if n_msgs > 1 else 0.0,
+            # deal-closure group (classifier-deal-closure design decision 1):
+            # features only, never a gate or a second threshold
+            "value_in_question": value_in_question(msgs, texts, mi, s, e),
+            "dimension_adjacent": dimension_adjacent(text, s, e),
+            "time_slot": time_slot(text, s, e),
+            "model_number": model_number(text, s, e),
+            "no_buyer_ack": no_buyer_ack,
+            "ends_in_hesitation": int(hesitation and not accept_suffix[mi]),
+            "third_party_quote": int(any(w in text.lower() for w in RETOLD_WORDS)),
         })
     return feats
 
@@ -491,7 +907,7 @@ def build_dataset(df: pd.DataFrame, word_pattern, tail_pattern, priors: dict):
         target = str(row.target).strip()
         cands = cr.dialog_candidates_pos(row.msgs, word_pattern, tail_pattern)
         prior = priors.get(row.vertical)
-        feats = dialog_features(row.msgs, cands, prior)
+        feats = dialog_features(row.msgs, cands, prior, word_pattern)
         for (span, _, _, _), f in zip(cands, feats):
             X.append(f)
             y.append(int(span.strip() == target) if target != NONE else 0)
@@ -554,16 +970,49 @@ def macro_f1_by_vertical(rows: list) -> tuple:
     return f1s, macro
 
 
-def pick_answers(dialog_scores: dict, thr: float) -> dict:
+def _reconcile_surface(above: list, best: tuple, pref: dict) -> str:
+    """Within one normalized value, answer the surface style train prefers, but
+    only when the highest-scoring candidate carries no mined style at all while
+    another above-threshold candidate with the same value does (design decision
+    3, settled by the OOF train run: overriding a scored style cost 88 correct
+    answers against 34 gained, the uncounted-style override costs 1 against 23).
+
+    `above` is the above-threshold (score, span) list and `best` its
+    highest-scoring pair. Candidates with a different normalized value, or with
+    no parseable value, are left alone; ties keep the higher score.
+    """
+    if not pref or len(above) < 2:
+        return best[1]
+    value = normalize_value(best[1])[0]
+    if value is None:
+        return best[1]
+    group = [(sc, sp) for sc, sp in above
+             if _value_matches(normalize_value(sp)[0] or -1.0, value)]
+    if len(group) < 2:
+        return best[1]
+    strength = {sp: style_strength(sp, pref) for _, sp in group}
+    if strength[best[1]] or not max(strength.values()):
+        return best[1]
+    return max(group, key=lambda p: (strength[p[1]], p[0]))[1]
+
+
+def pick_answers(dialog_scores: dict, thr: float, style_pref: dict = None) -> dict:
     """dialog_scores: chat_id -> list of (score, span). Answer = verbatim
-    span of the highest-scoring candidate when it exceeds thr, else NONE."""
+    span of the highest-scoring candidate when it exceeds thr, else NONE.
+    Among candidates above thr that normalize to the same value, a candidate
+    carrying no mined style loses to one that does (style_pref); the numeric
+    value answered never changes."""
     out = {}
     for chat, pairs in dialog_scores.items():
         if not pairs:
             out[chat] = NONE
             continue
-        score, span = max(pairs)
-        out[chat] = span if score > thr else NONE
+        above = [(sc, sp) for sc, sp in pairs if sc > thr]
+        if not above:
+            out[chat] = NONE
+            continue
+        best = max(above)
+        out[chat] = _reconcile_surface(above, best, style_pref or {})
     return out
 
 
@@ -572,15 +1021,25 @@ def threshold_search(dialog_scores: dict, gold: dict, verticals: dict) -> tuple:
     (task 3.2). Candidate thresholds are midpoints of observed per-dialog
     best scores plus the all-NONE and all-pass extremes.
 
-    Implemented as a descending sweep: as the threshold drops, dialogs 'pass'
-    one by one and only the passing counts of the affected label change, so
-    each candidate threshold costs O(1) updates + O(labels) F1 evaluation.
+    The sweep selects on UNRECONCILED best spans (style reconciliation is
+    post-hoc and deliberately never enters the threshold decision); it is
+    therefore consistent with the printed OOF macro only up to the narrow
+    reconciliation rule, which the reported number applies afterwards.
+    The incremental counting prices every dialog, including the ones that
+    carry no candidates (they answer NONE at every threshold), so the
+    denominator equals the val rows' denominator.
     """
     best = {}
     for chat, pairs in dialog_scores.items():
         if pairs:
             s, span = max(pairs)
             best[chat] = (s, span)
+    # dialogs that carry no candidates (absent from dialog_scores, or empty)
+    # never pass: they answer NONE at every threshold and are part of the
+    # metric denominator, exactly like the val rows.
+    for c in gold:
+        if c not in best:
+            best[c] = (-1.0, NONE)
     if not best:
         return 0.5, 0.0
 
@@ -717,6 +1176,8 @@ def selfcheck() -> None:
     # Realty clearly above Goods and Goods below the 1e5 magnitude band.
     train = cr.load_split("train")
     priors = mine_vertical_priors(train)
+    wp = cr.build_word_pattern(cr.mine_word_vocab(train))
+    tp = cr.build_tail_pattern(cr.mine_word_vocab(train))
     print(f"  vertical priors (train-only medians): "
           + ", ".join(f"{v}={p:,.0f}" if p else f"{v}=n/a" for v, p in priors.items()))
     assert priors["Realty"] and priors["Realty"] > priors["Goods"] >= 0, \
@@ -732,15 +1193,140 @@ def selfcheck() -> None:
     print(f"  priced numeric targets parseable: {parsed}/{len(numeric)}")
     assert parsed / len(numeric) > 0.9, "too many priced targets unparseable"
 
+    # deal-closure columns extend FEATURES and the matrix keeps one row per
+    # candidate, aligned with y / chats / spans
+    assert len(FEATURES) == 29, f"FEATURES should be 29 columns (22 base + 7 deal-closure), got {len(FEATURES)}"
+    print(f"  FEATURES = {len(FEATURES)} columns  OK")
+    sub = train.head(20)
+    X_sub, _, chats_sub, spans_sub = build_dataset(sub, wp, tp, priors)
+    assert list(X_sub.columns) == FEATURES, "feature column order must follow FEATURES"
+    n_cand_sub = sum(len(cr.dialog_candidates_pos(row.msgs, wp, tp))
+                     for row in sub.itertuples())
+    assert len(X_sub) == n_cand_sub == len(chats_sub) == len(spans_sub)
+    print(f"  FEATURES = {len(FEATURES)} columns, {len(X_sub)} candidate rows on "
+          f"{len(sub)} dialogs  OK")
+
+    # task 1.1: deal-closure extractors. The dimension / time-slot / model
+    # fragments are the Services false-price excerpts from the autopsy dump;
+    # the interrogative cases come from the autopsy dialogs quoted below.
+    deal_cases = [
+        ("Габариты 120х90 см подойдёт?", "dimension_adjacent"),
+        ("Запишу вас на 17 30", "time_slot"),
+        ("Записываю вас на 17:30", "time_slot"),
+        ("У меня acer a315, сколько?", "model_number"),
+        ("А за 2500 отдадите?", "value_in_question"),
+    ]
+    for text, flag in deal_cases:
+        m = re.search(r"\d[\d\s.,]*\d|\d", text)
+        assert m, f"no digit run in deal-closure case {text!r}"
+        got = {"value_in_question": value_in_question([], [text], 0, m.start(), m.end()),
+               "dimension_adjacent": dimension_adjacent(text, m.start(), m.end()),
+               "time_slot": time_slot(text, m.start(), m.end()),
+               "model_number": model_number(text, m.start(), m.end())}
+        print(f"  deal-closure {flag} on {text!r} -> {got[flag]}  "
+              f"{'OK' if got[flag] else 'FAIL'}")
+        assert got[flag], f"{flag} did not fire on {text!r}"
+    # plain price turns fire none of the span-local extractors, and a value in
+    # a declarative clause does not inherit a '?' from another clause
+    for text in ("Отдам за 5000, торг уместен", "Цена 5000. Скинете?"):
+        m = re.search(r"\d[\d\s.,]*\d|\d", text)
+        got = {"value_in_question": value_in_question([], [text], 0, m.start(), m.end()),
+               "dimension_adjacent": dimension_adjacent(text, m.start(), m.end()),
+               "time_slot": time_slot(text, m.start(), m.end()),
+               "model_number": model_number(text, m.start(), m.end())}
+        print(f"  deal-closure stays quiet on {text!r} -> {got}")
+        assert not any(got.values()), f"deal-closure fired on a plain price turn {text!r}"
+
+    # task 1.2: dialog-structure extractors, on abbreviated fixtures of the
+    # autopsy dialogs 27319964664 / 17437037638 / 41765141110 (all NONE)
+    dlg_quoted = [   # 17437037638: seller quoted 13000, buyer said 'подумаю'
+        {"side": False, "text": "Сколько будет стоить выкопать яму под три кольца?"},
+        {"side": True, "text": "Здравствуйте. Какой диаметр колец?"},
+        {"side": False, "text": "Внутренний 1,5"},
+        {"side": True, "text": "13000"},
+        {"side": False, "text": "Хорошо я подумаю"},
+    ]
+    dlg_retold = [   # 27319964664: quoted on Ozon, buyer left without a deal
+        {"side": False, "text": "Здравствуйте! Вам не нужен пластик прозрачный pc?"},
+        {"side": True, "text": "Фото посмотрел у вас в объявлений. НА Озоне 3 тыс руб новый"},
+        {"side": False, "text": "Он новый, вскрыта упаковка. Покупала за 3800"},
+        {"side": False, "text": "Отдам за 2500"},
+        {"side": True, "text": "Я подумаю, завтра напомните. Спасибо"},
+        {"side": False, "text": "Здравствуйте, извините, уже забрали, спасибо."},
+    ]
+    dlg_third = [    # 41765141110: 'я за 900 нашёл уже' (somebody else's price)
+        {"side": True, "text": "Данную модель могу напечатать за 2500 своим пластиком"},
+        {"side": False, "text": "Жесть, я за 900 нашёл уже"},
+        {"side": True, "text": "Есть такой вариант например 650 рублей будет стоить"},
+        {"side": False, "text": "Да не, там просто тип такую же продаёт"},
+    ]
+    dlg_closed = [   # the buyer accepts: every deal-closure flag stays 0
+        {"side": True, "text": "Здравствуйте, цена 5000"},
+        {"side": False, "text": "Хорошо, беру за 5000"},
+    ]
+    for dlg, expect in ((dlg_quoted, {"no_buyer_ack": 1, "ends_in_hesitation": 1}),
+                        (dlg_retold, {"no_buyer_ack": 1, "ends_in_hesitation": 1}),
+                        (dlg_third, {"no_buyer_ack": 1, "third_party_quote": 1})):
+        texts_d = [m["text"] for m in dlg]
+        feats_d = dialog_features(dlg, cr.dialog_candidates_pos(dlg, wp, tp),
+                                 priors["Services"], wp)
+        fired = {k: max(f[k] for f in feats_d) for k in expect}
+        print(f"  deal structure {expect} -> {fired} over {len(feats_d)} candidates")
+        assert fired == expect, f"deal-structure flags wrong for dialog excerpt {expect}"
+    closed_feats = dialog_features(dlg_closed, cr.dialog_candidates_pos(dlg_closed, wp, tp),
+                                   priors["Goods"], wp)
+    assert closed_feats and not any(closed_feats[0][f] for f in DEAL_FEATURES), \
+        "deal-closure flags must stay 0 on a dialog where the buyer accepts"
+    print(f"  deal-closure stays 0 on the accepted dialog  OK")
+
+    # task 2.1: surface-style preference mined from train targets only. The
+    # mined direction (probed before writing these assertions): plain digit
+    # grouping and spaced unit abbreviations dominate the dotted / glued forms,
+    # while reversed word-number order and a trailing dot stay rare.
+    pref = mine_style_preference(train)
+    print("  style preference (train targets): "
+          + ", ".join(f"{k}={v}" for k, v in pref.items()))
+    assert pref["plain_grouping"] > pref["dotted_grouping"], \
+        "train targets must prefer plain over dotted digit grouping"
+    assert pref["spaced_unit"] > pref["glued_unit"], \
+        "train targets must prefer spaced over glued unit abbreviations"
+    assert pref["currency_suffix"] > 0 and pref["trailing_dot"] < pref["plain_grouping"]
+
+    # task 2.2: within-value surface reconciliation in pick_answers. The rule
+    # is narrow on purpose (design decision 3): the mined preference overrides
+    # the score only when the best candidate matches no counted style.
+    recon_cases = [
+        # best '5 000' carries no counted style, so the counted '5000' wins
+        ({"c": [(0.9, "5 000"), (0.8, "5000")]}, "5000"),
+        ({"c": [(0.9, "1000.0"), (0.8, "1000")]}, "1000"),
+        # both forms counted (plain 1682 / dotted 457, spaced 773 / glued 626):
+        # the higher score is kept
+        ({"c": [(0.9, "380000"), (0.8, "380.000")]}, "380000"),
+        ({"c": [(0.9, "500тыс"), (0.8, "500 тыс")]}, "500тыс"),
+        # unparseable best / a different value: the highest score is answered
+        ({"c": [(0.9, "тысяч 5"), (0.8, "5000")]}, "тысяч 5"),
+        # below the threshold: NONE regardless of style
+        ({"c": [(0.4, "5 000"), (0.3, "5000")]}, NONE),
+    ]
+    for scores, expected in recon_cases:
+        got = pick_answers(scores, 0.5, pref)["c"]
+        print(f"  reconcile {sorted(scores['c'])} thr=0.5 -> {got!r}  "
+              f"{'OK' if got == expected else 'FAIL'}")
+        assert got == expected, f"reconciliation picked {got!r}, expected {expected!r}"
+    # reconciliation never changes the numeric value: every flipped pair keeps it
+    assert normalize_value("5 000")[0] == normalize_value("5000")[0]
+    assert normalize_value("1000.0")[0] == normalize_value("1000")[0]
+    assert style_strength("5 000", pref) == 0 and style_strength("5000", pref) > 0
+    assert normalize_value("тысяч 5")[0] is None, \
+        "reversed word-number order does not normalize, so it cannot reconcile"
+
     # task 2.4: seller echo fires when the seller states the number first
     msgs = [
         {"side": True, "text": "продам за 13000, торга нет"},
         {"side": False, "text": "за 13000 отдадите? да ок"},
     ]
-    wp = cr.build_word_pattern(cr.mine_word_vocab(train))
-    tp = cr.build_tail_pattern(cr.mine_word_vocab(train))
     cands = cr.dialog_candidates_pos(msgs, wp, tp)
-    feats = dialog_features(msgs, cands, priors["Goods"])
+    feats = dialog_features(msgs, cands, priors["Goods"], wp)
     echo_feats = [f for f in feats if f["seller_echo"] == 1]
     print(f"  seller echo on synthetic dialog -> {len(echo_feats)}/{len(cands)} candidates")
     assert echo_feats, "seller echo must fire when the seller states the number first"
@@ -758,10 +1344,74 @@ def selfcheck() -> None:
     X_sub, _, chats_sub, spans_sub = build_dataset(sub, wp, tp, priors)
     assert len(contexts_sub) == len(X_sub) == sum(sizes_sub)
     assert len(dtexts_sub) == len(sub)
+    assert X_sub.shape[1] == len(FEATURES)
     # dialog prior broadcast covers every candidate row
     priors_bcast = np.repeat(np.full(len(sub), 0.5), sizes_sub)
     assert len(priors_bcast) == len(X_sub)
     print(f"  build_contexts aligned on {len(sub)} dialogs / {len(X_sub)} candidates  OK")
+
+    # task 3.4 (classifier-bert-span-scorer): the encoder score column joins by
+    # candidate location, refuses a missing location, and widens the matrix by
+    # exactly one column. The fixtures are two real train dialogs, a priced one
+    # whose best candidate carries a high encoder score and a NONE one whose
+    # only candidate carries a low score, plus a synthetic missing row.
+    join_dialogs = train.head(2)
+    X_join, _, chats_join, spans_join = build_dataset(join_dialogs, wp, tp, priors)
+    cands_join = [(str(row.chat_id), mi, s, e)
+                  for row in join_dialogs.itertuples()
+                  for _, mi, s, e in cr.dialog_candidates_pos(row.msgs, wp, tp)]
+    assert len(cands_join) == len(X_join), "join fixture must cover every candidate"
+    # first dialog's candidates score high, second dialog's score low: the order
+    # follows build_dataset's contiguous per-dialog row blocks
+    n_first = len(cr.dialog_candidates_pos(join_dialogs.iloc[0].msgs, wp, tp))
+    fixture_rows = []
+    for i, (cid, mi, s, e) in enumerate(cands_join):
+        fixture_rows.append({"chat_id": cid, "msg_index": mi, "span_start": s,
+                             "span_end": e, "span": spans_join[i],
+                             "score": 0.93 if i < n_first else 0.04,
+                             "fold": 0, "encoder": "fixture", "n_span_tokens": 1})
+    fixture_table = pd.DataFrame(fixture_rows)
+    joined = join_scores(join_dialogs, wp, tp, fixture_table)
+    assert len(joined) == len(X_join), "one score per candidate"
+    assert joined[:n_first].min() > 0.9 and joined[n_first:].max() < 0.1, \
+        "joined scores must follow candidate order"
+    X_with = add_encoder_score(X_join, joined)
+    assert X_with.shape[1] == X_join.shape[1] + 1
+    assert SCORE_COLUMN in X_with.columns
+    print(f"  encoder join: {len(joined)} scores over {len(join_dialogs)} dialogs, "
+          f"matrix {X_join.shape[1]} -> {X_with.shape[1]} columns, "
+          f"priced best {joined[:n_first].max():.2f} / NONE best "
+          f"{joined[n_first:].max():.2f}  OK")
+    # a dropped location stops the run and names it
+    dropped = fixture_table.drop(index=0)
+    try:
+        join_scores(join_dialogs, wp, tp, dropped)
+    except MissingScoreError as exc:
+        msg = str(exc)
+        assert str(cands_join[0][0]) in msg and str(cands_join[0][1]) in msg, \
+            "the refusal must name the chat_id and message index"
+        print(f"  encoder join refuses a missing row: {msg[:72]}...  OK")
+    else:
+        raise AssertionError("a missing score-table row must stop the run")
+    # the fold map in the table must agree with this process's grouping
+    fold_map = dialog_fold_map(list(join_dialogs.chat_id))
+    assert set(fold_map) == {str(c) for c in join_dialogs.chat_id}
+    for cid, fold in fold_map.items():
+        assert isinstance(fold, int) and 0 <= fold < FOLDS
+    print(f"  encoder join fold map covers {len(fold_map)} fixture dialogs  OK")
+
+    # recall tables kept on train and val (the recall floor of the shipped
+    # generator: train 0.9810, val 0.9763)
+    train_rows = cr.recall_rows(train, wp, tp, "train")
+    cr.print_recall_table(train_rows, "train")
+    train_recall = sum(r["recalled"] for r in train_rows) / len(train_rows)
+    assert round(train_recall, 4) >= 0.9810, f"train recall floor broken: {train_recall:.4f}"
+    val = cr.load_split("val")
+    val_rows = cr.recall_rows(val, wp, tp, "val")
+    cr.print_recall_table(val_rows, "val")
+    val_recall = sum(r["recalled"] for r in val_rows) / len(val_rows)
+    assert round(val_recall, 4) >= 0.9763, f"val recall floor broken: {val_recall:.4f}"
+
     print("selfcheck OK")
 
 
@@ -769,7 +1419,9 @@ def main(train_only: bool = False) -> None:
     for bad in ("lightgbm", "xgboost", "catboost"):
         assert bad not in sys.modules, f"{bad} must not be imported (task 4.1)"
 
-    selfcheck()
+    if "--skip-selfcheck" not in sys.argv:
+        selfcheck()
+    mlflow_enabled = MLFLOW_FLAG in sys.argv
 
     train = cr.load_split("train")
     val = cr.load_split("val")
@@ -777,8 +1429,10 @@ def main(train_only: bool = False) -> None:
     wp = cr.build_word_pattern(vocab)
     tp = cr.build_tail_pattern(vocab)
 
-    # priors from train targets only; val labels never enter this step
+    # priors and the surface-style table come from train targets only;
+    # val labels never enter either step
     priors = mine_vertical_priors(train)
+    style_pref = mine_style_preference(train)
 
     X_train, y_train, train_chats, train_spans = build_dataset(train, wp, tp, priors)
     print(f"\n[train] candidates={len(X_train)} positives={int(y_train.sum())} "
@@ -806,7 +1460,41 @@ def main(train_only: bool = False) -> None:
 
     # task 3.1: two extra columns on the feature matrix (OOF values)
     X_train = add_stage2(X_train, ctx_oof, dlg_oof, dialog_sizes)
-    assert X_train.shape[1] == len(FEATURES) + len(STAGE2_FEATURES)
+    base_width = X_train.shape[1]
+
+    # optional encoder score column (classifier-bert-span-scorer, task 3.1):
+    # joined by candidate location, and only when a table is passed
+    score_table, scores_path, encoder_name = None, None, None
+    if SCORES_FLAG in sys.argv:
+        scores_path = sys.argv[sys.argv.index(SCORES_FLAG) + 1]
+        score_table = load_score_table(scores_path)
+        encoder_name = str(score_table.encoder.iloc[0])
+        # task 3.3: the table must cover the candidates this process generates,
+        # and its per-candidate fold must match the fold this process assigns the
+        # candidate's dialog to. A dialog with no generated candidate has no
+        # table row, which is expected; only a carried row with a divergent fold
+        # is a real contradiction. Key both maps as strings so int64 vs str
+        # chat ids cannot masquerade as a mismatch.
+        mine_folds = {str(k): v for k, v in dialog_fold_map(train.chat_id).items()}
+        table_folds = {}
+        for r in score_table.itertuples():
+            key = str(r.chat_id)
+            if key in mine_folds and mine_folds[key] != int(r.fold):
+                raise AssertionError(
+                    f"score table fold for chat_id {key} is {int(r.fold)}, "
+                    f"this process's GroupKFold assigns {mine_folds[key]}")
+        scored_chats = {str(r.chat_id) for r in score_table.itertuples()}
+        unscored = sorted(c for c in mine_folds if c not in scored_chats)
+        print(f"[train] score table carries {len(scored_chats)} train dialogs; "
+              f"{len(unscored)} generated no candidate so no table row")
+        # the join itself must find a score for every candidate this process builds
+        joined = join_scores(train, wp, tp, score_table)
+        assert len(joined) == len(X_train), ("score table row count must equal the "
+                                             "candidate count the classifier builds")
+        X_train = add_encoder_score(X_train, joined)
+        print(f"[train] joined {len(score_table)} encoder scores "
+              f"({encoder_name}) from {scores_path}")
+    assert X_train.shape[1] == base_width + (1 if score_table is not None else 0)
 
     # task 3.1: GroupKFold(5) by chat_id -> OOF scores on the augmented matrix
     oof = np.zeros(len(X_train))
@@ -820,19 +1508,40 @@ def main(train_only: bool = False) -> None:
     print(f"[train] OOF scores in [{oof.min():.4f}, {oof.max():.4f}] "
           f"({len(set(groups))} groups, no fold overlap)")
 
-    # group OOF candidate scores into per-dialog score lists
-    dialog_scores = group_runs(train_chats, oof, train_spans)
+    # (dialog-level structures used by thresholding and both evaluation paths)
     gold = {row.chat_id: str(row.target).strip() for row in train.itertuples()}
     verticals = {row.chat_id: row.vertical for row in train.itertuples()}
+    # group OOF candidate scores into per-dialog score lists (dialogs with no
+    # candidates get an empty list, so every gold row still resolves to NONE)
+    dialog_scores = {c: [] for c in gold}
+    dialog_scores.update(group_runs(train_chats, oof, train_spans))
 
-    # task 3.2: one global threshold on OOF train scores
-    thr, train_macro = threshold_search(dialog_scores, gold, verticals)
+    # task 3.2: one global threshold on OOF train scores (selection happens on
+    # UNRECONCILED scores: reconciliation is post-hoc and never enters the
+    # threshold decision; design decision 3). The reported/logged OOF macro
+    # uses reconciled answers so it is comparable to the val number.
+    thr, train_macro_unrecon = threshold_search(dialog_scores, gold, verticals)
+    oof_f1s, oof_macro = _oof_per_vertical(dialog_scores, gold, verticals, thr, style_pref)
     print(f"[train] selected global NONE threshold = {thr:.6f} "
-          f"(OOF train macro-F1 = {train_macro:.4f})")
+          f"(OOF train macro-F1 = {oof_macro:.4f}, unreconciled {train_macro_unrecon:.4f})")
+    for v in VERTICALS:
+        print(f"  [train] {v:<9} OOF F1 = {oof_f1s[v]:.4f}")
+    train_counts = (len(X_train), int(y_train.sum()), train.chat_id.nunique())
 
     if train_only:
         # development mode: OOF train signal only, val is NOT evaluated
         print("[train-only] val evaluation skipped (protocol: once, final run)")
+        _log_mlflow_run(
+            params={"stage": "train-only", "n_features": X_train.shape[1],
+                    "folds": FOLDS, "gbm_max_iter": 300, "gbm_learning_rate": 0.06,
+                    "gbm_random_state": 42, "reconciliation": "narrow",
+                    "train_split": "train", "eval_split": "none",
+                    "encoder_score": encoder_name or "none",
+                    "source_change": "classifier-deal-closure"},
+            metrics={"oof_train_macro_f1": oof_macro, "none_threshold": thr,
+                     **{f"oof_train_{v.lower()}_f1": oof_f1s[v] for v in VERTICALS}},
+            tags={"stage": "train-only", "source_change": "classifier-deal-closure"},
+            summary=_run_log_text(thr, oof_f1s, oof_macro, train_counts=train_counts))
         return
 
     # refit on all train, then evaluate val EXACTLY ONCE (task 4.1)
@@ -846,6 +1555,15 @@ def main(train_only: bool = False) -> None:
     ctx_val = context_score_fullfit(contexts_train, y_train, contexts_val)
     dlg_val = dialog_prior_fullfit(dialog_texts_train, y_dialog, dialog_texts_val)
     X_val = add_stage2(X_val, ctx_val, dlg_val, val_sizes)
+    if score_table is not None:
+        # val scores come from the full-train encoder, written by the same script
+        val_scores_path = (sys.argv[sys.argv.index(VAL_SCORES_FLAG) + 1]
+                           if VAL_SCORES_FLAG in sys.argv else
+                           os.path.join(os.path.dirname(os.path.abspath(scores_path)),
+                                        f"{encoder_name}_val.csv"))
+        val_table = load_score_table(val_scores_path)
+        X_val = add_encoder_score(X_val, join_scores(val, wp, tp, val_table))
+        print(f"[val] joined {len(val_table)} encoder scores from {val_scores_path}")
     assert X_val.shape[1] == X_train.shape[1]
     val_scores = final.predict_proba(X_val)[:, 1]
     assert val_scores.min() >= 0.0 and val_scores.max() <= 1.0
@@ -853,7 +1571,7 @@ def main(train_only: bool = False) -> None:
     val_dialogs = {c: [] for c in val.chat_id}
     val_dialogs.update(group_runs(val_chats, val_scores, val_spans))
 
-    answers = pick_answers(val_dialogs, thr)
+    answers = pick_answers(val_dialogs, thr, style_pref)
     rows = []
     for row in val.itertuples():
         rows.append((row.vertical, str(row.target).strip(), answers[row.chat_id]))
@@ -864,6 +1582,23 @@ def main(train_only: bool = False) -> None:
         print(f"  {v:<9} F1 = {f1s[v]:.4f}")
     print(f"  macro-F1 = {macro:.4f}")
     print(f"  (baseline 0.383; public reference without BERT 0.817)")
+
+    # optional mlflow tracking: one run per execution. val was already scored
+    # exactly once above; logging reads those numbers (no second val pass).
+    _log_mlflow_run(
+        params={"stage": "train+val", "n_features": X_train.shape[1],
+                "folds": FOLDS, "gbm_max_iter": 300, "gbm_learning_rate": 0.06,
+                "gbm_random_state": 42, "reconciliation": "narrow",
+                "train_split": "train", "eval_split": "val",
+                "encoder_score": encoder_name or "none",
+                "source_change": "classifier-deal-closure"},
+        metrics={"oof_train_macro_f1": oof_macro, "val_macro_f1": macro,
+                 "none_threshold": thr,
+                 **{f"oof_train_{v.lower()}_f1": oof_f1s[v] for v in VERTICALS},
+                 **{f"val_{v.lower()}_f1": f1s[v] for v in VERTICALS}},
+        tags={"stage": "train+val", "source_change": "classifier-deal-closure"},
+        summary=_run_log_text(thr, oof_f1s, oof_macro, val_f1s=f1s, val_macro=macro,
+                              train_counts=train_counts))
 
 
 if __name__ == "__main__":

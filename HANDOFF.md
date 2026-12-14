@@ -1,67 +1,156 @@
-# HANDOFF — Avito price classifier: TF-IDF + stage-2 increment
+# HANDOFF — BERT span-score column measured at +4.7 OOF points, awaiting the GPU
 
-## Original task & constraints
-Improve the classic-stack price classifier in `/home/sinorin/jupyter/Avito`. User chose the
-"stronger classic increment" direction (TF-IDF context + stage-2 dialog features), NOT the
-quick-win tiebreak and NOT Colab BERT. Hard constraints: scikit-learn/pandas/numpy/scipy only
-(no lightgbm/xgboost/catboost, no GPU); CPU only; single root-level file convention; `data/`
-read-only; validation evaluated exactly once with a frozen global threshold; every mined
-statistic from train targets only; internship take-home — no code/features/regexes copied from
-the three public solutions reviewed (architecture only). User prefers action over ceremony
-("bro can you just start"); do not stop to ask for confirmation on direction.
+## Where this stands (2026-12-14)
+The OpenSpec change `classifier-bert-span-scorer` is implemented and measured
+for one of its two encoders. A fine-tuned `cointegrated/rubert-tiny2` scores
+every candidate and its score joins into `classifier.py` as one extra column,
+lifting OOF train macro-F1 from **0.7529 to 0.8002** and Services from
+**0.6186 to 0.6887**. Sixteen of nineteen tasks are complete.
 
-## Completed this session
-1. **Previous change `classifier-classic-stack` finished: 8/8 tasks, `openspec` reports
-   `all_done`.** `classifier.py` (new, repo root) + position-aware export in
-   `candidate_recall.py`. Baseline result: **val macro-F1 0.7638** (Goods 0.8167,
-   Transport 0.8069, Realty 0.7692, Services 0.6626), frozen threshold **0.019063**,
-   OOF train macro-F1 0.7209. Baseline floor 0.383; public non-BERT reference 0.817.
-   NOT archived, NOT committed. HEAD = `2cd4e9a`.
-2. **Error autopsy of the 770 val misses** (3621 dialogs, 65.1% NONE; 1084 NONE dialogs
-   have candidates):
-   - `false_price` **605** (NONE dialogs priced; 56% FP over candidate-bearing NONE) — the wall.
-   - `wrong_span` 135: 54 same-normalized-value surface noise (trailing-dot variants; train
-     targets prefer non-dotted form 43:2), 81 different-value mis-ranks.
-   - `recall_miss` 28 (ceiling), `no_candidate` 2. Oracle fix of wrong_span alone → 0.9397.
-3. **New OpenSpec change `classifier-tfidf-stage2` created; all 4 artifacts done and
-   `openspec validate` passes**: proposal.md, specs/candidate-classification/spec.md (ADDED
-   requirements: context-aware scoring, stage-2 dialog price prior), design.md, tasks.md.
-   Hindsight initiative captured: page `kp-627a7ea6d6ee4db6ab337465fdcd9157`.
+Three tasks are open and **all three need the GPU**, which was held by another
+job on this machine on 2026-12-14:
 
-## Key design decisions (in openspec/changes/classifier-tfidf-stage2/design.md)
-- Two new **feature columns** (`context_score`, `dialog_prior`) into the existing GBM — NOT a
-  hard gate/second threshold (spec forbids it). Answer selection + single global threshold stay.
-- Context = ±120-char window around span inside its buyer message.
-- Dialog text = concatenation of ALL messages (buyer+seller); prior label = `target != NONE`.
-- `TfidfVectorizer` word (1,2)-grams, `sublinear_tf`, `min_df=3`, `max_features=30000`,
-  `token_pattern=r"(?u)\b\w+\b"`; `LogisticRegression(lbfgs, max_iter=1000, random_state=42)`;
-  dialog model adds `class_weight="balanced"`.
-- OOF: context model GroupKFold(5) by `chat_id`; dialog model KFold(5) over dialogs; val from
-  full-train fits. GBM's existing GroupKFold threshold loop untouched, runs on augmented matrix.
-- `build_contexts(df, wp, tp)` must stay row-aligned with `build_dataset` (same itertuples +
-  `dialog_candidates_pos` order); dialog prior broadcast over contiguous candidate blocks.
+1. `4.2` modernbert OOF table. `deepvk/RuModernBERT-base` at its
+   `patched-tokenizer` revision, 8,192-token ceiling. Run:
+   ```
+   HF_HUB_OFFLINE=1 python bert_span_scorer.py --oof modernbert --epochs 3 \
+       --device cuda --max-width 8192 --batch-tokens 8192 \
+       --out scores/modernbert_oof_train.csv
+   ```
+   It completed once at 07:40 and OOM'd twice afterwards only because the card
+   was shared. It needs roughly 20 GB free.
+2. `4.3` the single validation evaluation, spent once and only once. Run the
+   `--val` step for the winning encoder, which also saves the full-train model
+   the test path needs:
+   ```
+   HF_HUB_OFFLINE=1 python bert_span_scorer.py --val <winner> --epochs 3 \
+       --device cuda --max-width <ceiling> --save-model models/<winner>_fulltrain.pt
+   python classifier.py --scores scores/<winner>_oof_train.csv
+   ```
+   Compare against shipped val 0.7710 and the public non-BERT reference 0.817.
+3. `4.5` is conditional and does not fire: 0.8002 already beats 0.7529.
 
-## Remaining work (tasks.md order — NONE started yet)
-1.1 `candidate_context` + `build_contexts` in classifier.py (alignment assertions).
-2.1 context scorer (OOF on train, full-fit on val). 2.2 dialog prior (KFold OOF, balanced).
-3.1 append 2 columns to feature matrix (X_train.shape[1] == len(FEATURES)+2).
-3.2 extend selfcheck; GBM trains on augmented matrix.
-4.1 run pipeline; OOF train macro-F1 must beat 0.7209 (develop on OOF ONLY, not val).
-4.2 evaluate val exactly once; compare vs 0.7638 / 0.817.
-5.1 keep no-lightgbm assertion; CPU-only run.
-Then: check off tasks.md boxes, report results. Do NOT evaluate val more than once.
+## The two encoders
+| | `cointegrated/rubert-tiny2` | `deepvk/RuModernBERT-base` |
+|---|---|---|
+| parameters | 12M | 150M |
+| ceiling | 2,048 | 8,192 |
+| train dialogs truncated | 3 | 0 |
+| OOF macro-F1 | **0.8002** | not yet measured |
 
-## Gotchas
-- `openspec` CLI: use `openspec status --change <id>` / `openspec instructions apply --change
-  "<id>" --json`. Delta specs against a capability not yet in `openspec/specs/` validate fine
-  (previous change did the same); no need to archive first.
-- `classifier.py` structure: `build_dataset` → (X, y, chats, spans) rows contiguous per dialog;
-  `group_runs`, `pick_answers`, `threshold_search` (descending sweep), `macro_f1_by_vertical`,
-  `selfcheck`, `main`. FEATURES list currently 22 entries.
-- Known deviation already accepted: design of previous change expected Realty median "in the
-  millions"; verified train medians are Realty 23k (bimodal), Goods 2k; selfcheck asserts the
-  verified profile.
-- Working tree uncommitted: modified `candidate_recall.py`, `openspec/changes/classifier-classic-stack/*`;
-  new `classifier.py`, `openspec/changes/classifier-tfidf-stage2/*`, `HANDOFF.md`.
-- Hindsight: search pages before bugs/tests/new work; credit hits with the exact blockquote
-  format; pages were mostly "Generating content..." — retry reads if grounding needed.
+`DeepPavlov/rubert-base-cased-conversational` was dropped: it ships no
+`tokenizer.json`, so `AutoTokenizer.from_pretrained` fails on transformers 5.22
+and a fast tokenizer built from its `vocab.txt` returned `[UNK]` throughout.
+
+## What was fixed on the way, so it is not re-discovered
+- The join key is the **message-local** offset from `dialog_candidates_pos`
+  (`local_start`/`local_end`), never `start - msg_start`. Head-and-tail
+  truncation shifts the dialog-global offsets but not the message-local ones,
+  and the earlier version wrote 12 negative keys for tail spans.
+- A span whose characters fall in the dropped middle of a truncated dialog
+  still emits a table row, scoring from `[CLS]` pooling, so the table row count
+  always equals the classifier's candidate count (16 rows on tiny2).
+- `SpanScorer` must be in **eval mode** when scoring. A freshly loaded model
+  defaults to train mode, so dropout stayed active and the same weights gave
+  different tables; `load_model` and `score_examples` both force `eval()`.
+- A single wide dialog OOMs eager attention no matter how batches are split,
+  which is what `--max-width` is for. `expandable_segments` caused a
+  `c10::Error` core dump and is not used.
+- Measured figures live in
+  `openspec/changes/classifier-bert-span-scorer/measurements.md`.
+
+## Numbers for the current table (tiny2, 2,048 ceiling)
+OOF train macro-F1 0.8002 at threshold 0.045506, Goods 0.8498,
+Transport 0.8496, Realty 0.8127, Services 0.6887. Table:
+`scores/tiny2_oof_train.csv`, 39,294 rows over 13,268 dialogs, 5 dialog-grouped
+folds, no duplicate location, scores in [0, 1]. Val was **not** evaluated.
+
+## Verified constraints
+- `classifier.py` runs with the joined column and with `torch` and
+  `transformers` genuinely unimportable; the lightgbm/xgboost/catboost
+  assertion still holds.
+- `data/` is untouched; the pipeline stays three root-level modules;
+  the NONE threshold is still one global value with no per-vertical branch.
+- Recall floors intact: train 0.9810, val 0.9763.
+
+---
+
+# Earlier history (kept as the record)
+
+## The residual cleanup was reverted (2026-12-13)
+- Measured variants sat between 0.7430 and 0.7527 OOF macro-F1, and the final
+  one (threshold 0.009476, 34 matrix columns) put all four verticals below
+  their floors: Goods 0.8098, Transport 0.8011, Realty 0.7602, Services 0.6007.
+  Adding columns and tightening the candidate grammar did not buy F1.
+- Revert state: `candidate_recall.py` and `misses.csv` are back at HEAD, and
+  `classifier.py` is back to the 29-name feature list (29 hand-crafted plus 2
+  TF-IDF = 31 matrix columns). The accept-precision layer, the two refusal
+  columns, `junk_span`, `REFUSE_WORDS` and the task 1.1/2.1/2.2/3.x selfcheck
+  fixtures are gone.
+- The revert is verified by exact reproduction, not by tuning:
+  `python classifier.py --train-only` prints threshold 0.016413, OOF train
+  macro-F1 0.7529 (unreconciled 0.7460), Goods 0.8142, Transport 0.8108,
+  Realty 0.7681, Services 0.6186, OOF range [0.0002, 0.9900] — matching MLflow
+  run `7d761fb2bf5648b89408e97f7884ae76` and `/tmp/full_run2.log` line for
+  line, selfcheck output included. Val was not evaluated during the revert.
+- Correction to the residual design doc: the deal-structure accept scan is
+  word-aware (`ACCEPT_PATTERNS` through `_has_accept`), not bare `ACCEPT_WORDS`
+  substring. The shipped selfcheck fixture for dialog 27319964664 proves it:
+  the buyer writes "Покупала за 3800", and a bare "ок" substring test clears
+  `no_buyer_ack` where the fixture asserts `no_buyer_ack = 1`.
+- The variant run `540dd608b06343f4a34e87c751f9173c` (val macro 0.7683,
+  threshold 0.009476, logged 2026-12-13 19:24) is a discarded config, not the
+  shipped one. It is the only val evaluation spent on a non-shipped config.
+
+## Shipped numbers (config B, the narrow reconciliation rule)
+- OOF train macro-F1 0.7529 (the 0.7460 the sweep printed before the
+  2026-12-13 fix excluded the ~6598 no-candidate dialogs from its denominator;
+  the honest reconciled number is 0.7529 and the printed/logged number now
+  comes from the same row-level macro the val path uses; threshold selection
+  itself stays on unreconciled scores, per design decision 3).
+- val macro-F1 0.7710 (evaluated exactly once for this config, 2026-12-13,
+  /tmp/full_run2.log): Goods 0.8430, Transport 0.8423, Realty 0.7676,
+  Services 0.6312. Threshold frozen at 0.016413.
+- The superseded wide rule (0.7460 OOF / 0.7578 val) was backfilled as a
+  tagged historical run, marked superseded.
+
+## MLflow integration (what changed in classifier.py)
+- `--mlflow` on the command line logs one run per `python classifier.py`
+  execution (train-only or train+val) in experiment `avito-price-classifier`
+  (id 37 on https://mlflow.sinorin.ru). Params: stage, n_features=31, folds,
+  GBM hyperparams, reconciliation mode, train/eval split, source change.
+  Metrics: OOF train macro-F1 + 4 per-vertical OOF F1s, the frozen NONE
+  threshold, and on the val path val macro-F1 + 4 per-vertical F1s. Artifact:
+  run_summary.txt with the same numbers the prints carry. mlflow is imported
+  lazily and only when the flag is passed, so no-flag runs keep the
+  sklearn-only runtime and the task-4.1 assertion passes on machines without
+  mlflow. Credentials: env vars first, then the mlflow block in
+  ~/.config/mcp/mcp.json (pi's own config; nothing lands in the repo).
+- The threshold sweep now counts no-candidate dialogs (they answer NONE at
+  every threshold and belong in the denominator, exactly like val rows).
+- `_oof_per_vertical` reports the reconciled OOF macro so the printed/logged
+  number matches the val metric; the sweep still selects on unreconciled
+  scores. The old assert(equality) was wrong-by-design once reconciliation
+  exists and is gone.
+- `mlflow_backfill_runs.py` at repo root is a one-shot admin script
+  (outside classifier.py; the single-file convention covers the classifier
+  pipeline, not this data-admin tool). It logged the two 2026-12-13 configs
+  as runs 6deb9be6 (wide, superseded) and 04dc908f (narrow, shipped) plus
+  today's dev train-only run 7d761fb was logged natively by the flag.
+
+## Remaining / next steps
+- Commit if desired: classifier.py, the synced main spec, HANDOFF.md, the
+  archive dir, mlflow_backfill_runs.py, and the two open change dirs
+  (`classifier-false-price-residual`, kept as the measured-negative record).
+- Realty val F1 is still below the previous change (0.7676 vs 0.7883) even
+  though OOF Realty improved (0.7638 now 0.7681). Diagnose on OOF only -
+  val is spent.
+- Any next attempt at the 2,162 false-price answers needs a lever other than
+  more feature columns or grammar suppression: those two were measured and did
+  not move F1. The val set is spent for every config tried so far.
+
+## Constraints still binding
+scikit-learn/pandas/numpy/scipy only (the lightgbm/xgboost/catboost import
+assertion in `main` passes); CPU only; single root-level file; `data/` read-only;
+every mined statistic from train targets only; no code copied from the public
+reference solutions.
