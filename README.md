@@ -34,6 +34,7 @@
 - `bert_span_scorer.py` - обучение и скоринг span-модели `rubert-tiny2`.
 - `predict.py` - live-предсказание по сохранённому bundle.
 - `answer.csv` - готовый ответ для `data/test.csv`.
+- `artifacts/tiny2-role-29/` - обученный bundle для предсказания (вес `encoder.pt` хранится через Git LFS).
 - `architecture.md` - описание пайплайна.
 - `HANDOFF.md` - текущее состояние, измерения и история изменений.
 - `notebooks/` - русскоязычные разборы данных, признаков, моделей и пайплайна.
@@ -55,9 +56,30 @@ Hugging Face.
 
 ## Запуск решения
 
-Положите `train.csv`, `val.csv`, `test.csv` из архива в каталог `data/`:
+Для получения `answer.csv` нужен только `test.csv` из исходного архива.
+Положите исходные файлы в каталог `data/`:
+
+```bash
+mkdir -p data
+unzip Данные_для_кандидатов.zip -d data/
+```
 
 Все команды выполняются из корня репозитория.
+
+### Быстрый путь: предсказание из готового bundle
+
+Обученный bundle уже лежит в `artifacts/tiny2-role-29/`, но `encoder.pt`
+хранится через Git LFS. После клонирования репозитория подтяните его и
+запустите предсказание без обучения моделей:
+
+```bash
+git lfs install
+git lfs pull
+python predict.py --input data/test.csv --output answer.csv \
+  --artifacts artifacts/tiny2-role-29 --device auto
+```
+
+Ниже описано полное воспроизведение с обучением энкодера и сборкой bundle с нуля.
 
 ### 1. Проверка генератора кандидатов
 

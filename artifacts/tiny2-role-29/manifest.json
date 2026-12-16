@@ -1,0 +1,236 @@
+{
+  "schema_version": "price-prediction-bundle-v2",
+  "model_family": "sklearn_histgb",
+  "created_at": "2026-12-16T17:08:49.816142+00:00",
+  "feature_names": [
+    "value_log10",
+    "log_gap_prior",
+    "in_prior_range",
+    "is_word_only",
+    "has_mult",
+    "roundness",
+    "n_digits",
+    "offer_frame",
+    "quantity_trap",
+    "excl_discount",
+    "excl_tradein",
+    "interrogative",
+    "seller_echo",
+    "seller_reject",
+    "seller_accept",
+    "value_rank_frac",
+    "is_dialog_max",
+    "log_scale_gap",
+    "msg_pos_frac",
+    "value_in_question",
+    "dimension_adjacent",
+    "time_slot",
+    "model_number",
+    "no_buyer_ack",
+    "is_last_price_turn",
+    "surface_len",
+    "context_score",
+    "dialog_prior",
+    "encoder_score"
+  ],
+  "blocks": [
+    {
+      "id": "numeric_shape",
+      "version": 1,
+      "stage": 1,
+      "columns": [
+        "value_log10",
+        "log_gap_prior",
+        "in_prior_range",
+        "is_word_only",
+        "has_mult",
+        "roundness",
+        "n_digits"
+      ]
+    },
+    {
+      "id": "lexical_frames",
+      "version": 1,
+      "stage": 1,
+      "columns": [
+        "offer_frame",
+        "quantity_trap",
+        "excl_discount",
+        "excl_tradein",
+        "interrogative"
+      ]
+    },
+    {
+      "id": "seller_reaction",
+      "version": 1,
+      "stage": 1,
+      "columns": [
+        "seller_echo",
+        "seller_reject",
+        "seller_accept"
+      ]
+    },
+    {
+      "id": "dialog_rank",
+      "version": 1,
+      "stage": 1,
+      "columns": [
+        "value_rank_frac",
+        "is_dialog_max",
+        "log_scale_gap",
+        "msg_pos_frac"
+      ]
+    },
+    {
+      "id": "deal_span",
+      "version": 1,
+      "stage": 1,
+      "columns": [
+        "value_in_question",
+        "dimension_adjacent",
+        "time_slot",
+        "model_number"
+      ]
+    },
+    {
+      "id": "dialog_deal_state",
+      "version": 1,
+      "stage": 2,
+      "columns": [
+        "no_buyer_ack"
+      ]
+    },
+    {
+      "id": "cross_candidate_flags",
+      "version": 1,
+      "stage": 2,
+      "columns": [
+        "is_last_price_turn",
+        "surface_len"
+      ]
+    },
+    {
+      "id": "context_score",
+      "version": 1,
+      "stage": 3,
+      "columns": [
+        "context_score"
+      ]
+    },
+    {
+      "id": "dialog_prior",
+      "version": 1,
+      "stage": 3,
+      "columns": [
+        "dialog_prior"
+      ]
+    },
+    {
+      "id": "encoder_score",
+      "version": 1,
+      "stage": 3,
+      "columns": [
+        "encoder_score"
+      ]
+    }
+  ],
+  "threshold": 0.311380072850146,
+  "encoder": {
+    "name": "tiny2",
+    "model_file": "encoder.pt",
+    "role_markers": true
+  },
+  "vocabulary": [
+    "один миллион восемьсот руб",
+    "семьсот пятьдесят доллар",
+    "пятьдесят тысяч рублей",
+    "одну тысячу рублей",
+    "полмиллиона рублей",
+    "девятнадцать тысяч",
+    "двести шестьдесят",
+    "миллион пятьдесят",
+    "миллион тридцать",
+    "четыре четыреста",
+    "миллион пятьсят",
+    "Миллион двести",
+    "миллион двести",
+    "пятьсот тысяч",
+    "четыре триста",
+    "тысячу рублей",
+    "сорок восемь",
+    "девятнадцать",
+    "два миллиона",
+    "один миллион",
+    "полмиллиона",
+    "двестиписят",
+    "тысячи две",
+    "шестьдесят",
+    "четыре млн",
+    "полтинник",
+    "четыреста",
+    "пятьдесят",
+    "восемьсот",
+    "пол цены",
+    "тридцать",
+    "единичку",
+    "миллиона",
+    "семьсот",
+    "трёхсот",
+    "пятьсят",
+    "пятёрку",
+    "миллион",
+    "десятку",
+    "лям чик",
+    "полтора",
+    "пятьсот",
+    "Миллион",
+    "Полтора",
+    "триста",
+    "рублей",
+    "доллар",
+    "тысяча",
+    "милион",
+    "четыре",
+    "восемь",
+    "двести",
+    "пару т",
+    "мильон",
+    "тысячу",
+    "тысячи",
+    "тысяч",
+    "сотку",
+    "сорок",
+    "Сотку",
+    "лимон",
+    "шесть",
+    "лямон",
+    "сотка",
+    "тыщу",
+    "одну",
+    "пять",
+    "один",
+    "цены",
+    "пару",
+    "чик",
+    "два",
+    "млн",
+    "три",
+    "лям",
+    "руб",
+    "тыс",
+    "Лям",
+    "пол",
+    "две",
+    "т"
+  ],
+  "library_versions": {
+    "python": "3.13.13",
+    "numpy": "2.4.6",
+    "pandas": "3.0.3",
+    "scikit-learn": "1.9.0",
+    "joblib": "1.5.3",
+    "pymorphy3": "2.0.6",
+    "torch": "2.13.0+cu130",
+    "transformers": "5.22.1"
+  }
+}

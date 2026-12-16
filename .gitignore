@@ -13,4 +13,5 @@ scores/
 models/
 
 # self-contained prediction bundles (manifest + classifier.joblib + encoder.pt)
-artifacts/
+artifacts/*
+!artifacts/tiny2-role-29/
