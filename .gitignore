@@ -2,6 +2,10 @@ __pycache__/
 *.pyc
 .ipynb_checkpoints/
 *.zip
+
+# Raw dialogs and generated recall misses are local only
+data/
+misses.csv
 # BERT span-scorer score tables (regenerable from bert_span_scorer.py)
 scores/
 

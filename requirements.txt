@@ -1,0 +1,18 @@
+# Core CPU stack (candidate generation, features, classifier, bundle)
+numpy==2.4.6
+pandas==3.0.3
+scikit-learn==1.9.0
+joblib==1.5.3
+pymorphy3==2.0.6
+
+# Encoder stage (bert_span_scorer.py / predict.py live scoring).
+# A CUDA wheel is recommended for training; install the CPU wheel only if needed.
+torch==2.13.0
+transformers==5.22.1
+
+# Report notebooks
+matplotlib==3.11.1
+ipython==9.14.1
+
+# Optional: classifier.py --mlflow and mlflow_backfill_runs.py
+mlflow==3.16.0
