@@ -66,7 +66,7 @@ unzip Данные_для_кандидатов.zip -d data/
 
 Все команды выполняются из корня репозитория.
 
-### Быстрый путь: предсказание из готового bundle
+### Предсказание из готовых моделей
 
 Обученный bundle уже лежит в `artifacts/tiny2-role-29/`, но `encoder.pt`
 хранится через Git LFS. После клонирования репозитория подтяните его и
@@ -79,9 +79,9 @@ python predict.py --input data/test.csv --output answer.csv \
   --artifacts artifacts/tiny2-role-29 --device auto
 ```
 
-Ниже описано полное воспроизведение с обучением энкодера и сборкой bundle с нуля.
+### Обучение с нуля (опционально)
 
-### 1. Проверка генератора кандидатов
+#### 1. Проверка генератора кандидатов
 
 ```bash
 python candidate_recall.py
@@ -89,7 +89,7 @@ python candidate_recall.py
 
 Ожидаемые floors recall: train `0.9810`, val `0.9763`.
 
-### 2. Таблицы скоринга энкодера
+#### 2. Таблицы скоринга энкодера
 
 Обучение `rubert-tiny2` удобно выполнять на GPU (в работе использовался Colab
 T4). Команды создают `scores/` и `models/` при необходимости.
@@ -105,7 +105,7 @@ python bert_span_scorer.py --val tiny2 --role-markers \
   --save-model models/tiny2_role_fulltrain.pt
 ```
 
-### 3. Сборка классификатора
+#### 3. Сборка классификатора
 
 ```bash
 python classifier.py --train-only --role-markers \
@@ -114,7 +114,7 @@ python classifier.py --train-only --role-markers \
   --save-artifacts artifacts/tiny2-role-29
 ```
 
-### 4. Получение `answer.csv`
+#### 4. Получение `answer.csv`
 
 ```bash
 python predict.py --input data/test.csv --output answer.csv \
