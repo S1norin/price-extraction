@@ -2,8 +2,6 @@
 
 This project extracts the maximum price a buyer is willing to pay from Russian Avito chat dialogs. For each dialog the pipeline outputs the buyer's price **verbatim as written** (for example `13 тысяч` or `12,5к`), or `NONE` when the buyer never named an acceptable price. Quality is scored with the official Stepik metric: per vertical `F1 = 2*C/(P+T)` on exact string match, macro-averaged equally over Goods, Transport, Realty and Services.
 
-The interactive version of this document is `architecture.html` (open it in a browser; it has a clickable flow diagram with payloads, step controls and dark/light themes).
-
 ## Components
 
 | Component | File | Role |

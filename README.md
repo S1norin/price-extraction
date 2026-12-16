@@ -35,7 +35,7 @@
 - `bert_span_scorer.py` - обучение и скоринг span-модели `rubert-tiny2`.
 - `predict.py` - live-предсказание по сохранённому bundle.
 - `answer.csv` - готовый ответ для `data/test.csv`.
-- `architecture.md` и `architecture.html` - описание пайплайна.
+- `architecture.md` - описание пайплайна.
 - `HANDOFF.md` - текущее состояние, измерения и история изменений.
 - `notebooks/` - русскоязычные разборы данных, признаков, моделей и пайплайна.
 - `openspec/` - спецификации, изменения и протоколы измерений.
