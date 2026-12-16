@@ -1,6 +1,254 @@
 # HANDOFF — staged feature builder in features.py (bundle v2)
 
-## Current state (2026-12-15, change classifier-feature-builder)
+## Current state (2026-12-17, change role-marker-submission: role-conditioned tiny2-29 submission)
+The current submission is role-conditioned `tiny2-29` at threshold `0.311380`
+(bundle `artifacts/tiny2-role-29`; old `artifacts/tiny2-29` stays untouched for
+rollback). The bundle
+manifest records `encoder.role_markers: true`, and `predict.py` validates that
+optional boolean (missing means false) and applies the buyer `Покупатель: ` and
+seller `Продавец: ` prefixes during live scoring. Old bundles without the field
+remain loadable with unprefixed scoring. `classifier.py --role-markers` is
+accepted only for encoder artifact saving (`--save-artifacts`) and is rejected
+with `--classic` or without artifact saving.
+
+Role artifacts are `scores/tiny2_role_val.csv` (6,405 unique val candidate
+locations, same keys as the baseline val table; sha256 `23fd2ff2...b30dda9`),
+`models/tiny2_role_fulltrain.pt` (saved before val scoring; sha256
+`fc942118...f6c3fcb`), `artifacts/tiny2-role-29` (29 features, 10 blocks,
+encoder `tiny2`, `role_markers: true`, threshold `0.311380`), and the regenerated
+root `answer.csv` (3,349 rows, 2,153 NONE, 100 answers changed vs the previous
+answer; sha256 `ec70cbe9...4dc34b`). The old `answer.csv` sha256 is
+`b325227f...27cf97a` and remains reproducible byte-identically from
+`artifacts/tiny2-29`.
+
+OOF train at the own-selected threshold `0.311380` reaches official macro-F1
+`0.8269` (`Goods 0.8957`, `Transport 0.9010`, `Realty 0.8430`, `Services
+0.6679`). The pre-registered fixed-threshold gate still failed on this
+configuration at `0.250790`: OOF `0.8236` (`-0.0021`), Services `0.6610`
+(`-0.0096`), paired-bootstrap 95% CI `[-0.008891, +0.004582]` with
+`P(delta > 0)=0.2744`, and 2/3 fold seeds positive. The user explicitly waived
+that gate and adopted the post-hoc OOF-selected threshold; the historical
+negative record in `openspec/changes/encoder-speaker-role-conditioning/` is
+unchanged. Role prefixes increase truncation to 6 dialogs / 13 `cls_fallback`
+candidates (baseline 3 / 8).
+
+The single frozen-threshold validation evaluation for this configuration was
+run once and reported official macro-F1 `0.8263` (`Goods 0.9079`, `Transport
+0.9085`, `Realty 0.8220`, `Services 0.6667`; label-average diagnostic
+`0.7875`). It is recorded as-is in
+`openspec/changes/role-marker-submission/measurements.md` and was not used to
+retune anything. Role parity against `scores/tiny2_role_val.csv` with
+`models/tiny2_role_fulltrain.pt` matched at `max_abs_diff=0.00000002`; the
+unprefixed parity check against `scores/tiny2_val.csv` still matches at
+`0.00000018`. Rollback artifacts `artifacts/tiny2-29`,
+`scores/tiny2_oof_train.csv`, `scores/tiny2_val.csv`, and
+`models/tiny2_fulltrain.pt` are untouched and keep their pre-change hashes.
+
+## Previous state (2026-12-16, change classifier-russian-morphology: measured negative, rolled back)
+The Russian numeral parser and morphology candidate experiment was implemented,
+measured on OOF train, failed its pre-registered gate, and was rolled back.
+The shipped candidate generator and feature normalization are the
+pre-morphology behavior again (`candidate_recall.py` restored to pre-change
+sha256 `51a19b8d...`): train recall `6649/6778 = 0.9810`, val recall
+`1234/1264 = 0.9763`. The classic CPU diagnostic with the new candidates reached
+threshold `0.184080` and macro `0.7843` (`Goods 0.8680`, `Transport 0.8807`,
+`Realty 0.8007`, `Services 0.5878`).
+
+The two new ignored encoder OOF tables are `scores/tiny2_morph_oof_train.csv`
+(sha256 `01d23758...2dff385`; 34,719 unique locations; truncation 3,
+cls_fallback 16) and `scores/tiny2_morph_role_oof_train.csv`
+(sha256 `5a21d3d3...670f53f`; 34,719 locations; truncation 6, cls_fallback 20).
+At fixed threshold `0.250790`: morphology reference `0.8149` (`Goods 0.8848`,
+`Transport 0.8951`, `Realty 0.8287`, `Services 0.6510`) versus shipped baseline
+`0.8257` (`-0.0108`; bootstrap 95% CI `[-0.01833, -0.00324]`; 0/3 fold seeds
+positive). Morphology plus `--role-markers` reached `0.8233`, which is `+0.0084`
+over the morphology reference and passes that comparison (all three fold seeds
+positive, bootstrap CI `[+0.00110, +0.01561]`), but is still `-0.0023` below the
+shipped baseline. Own-threshold diagnostics also stayed below baseline:
+morphology 0.8157 at `0.275722` (`-0.0100`), combined 0.8236 at `0.270892`
+(`-0.0021`; bootstrap CI `[-0.00964, +0.00552]`). The morphology gate failed
+on every condition, so task 3.5 did not fire and validation was not evaluated.
+
+Dependency infrastructure from the change remains in place: `pymorphy3 ==
+2.0.6` is installed and recorded in bundle manifests, `model_family =
+sklearn_histgb` is recorded, the runtime guard enforces CPU-only/torch-free
+paths while permitting optional boosting libraries, and the default model
+family is still scikit-learn `HistGradientBoostingClassifier`. Rollback
+verification: `python3 classifier.py --train-only --skip-selfcheck` reproduces
+29 columns, threshold `0.250790`, and OOF official macro-F1 `0.8257`;
+`python3 predict.py --selfcheck` passes; old score tables, checkpoint,
+`artifacts/tiny2-29`, and `answer.csv` kept their pre-change hashes. Full
+numbers are in `openspec/changes/classifier-russian-morphology/measurements.md`.
+
+## Previous state (2026-12-16, change encoder-speaker-role-conditioning: measured negative, rolled back)
+The encoder gained an opt-in `--role-markers` dialog-assembly path that prefixes
+buyer messages with `Покупатель: ` and seller messages with `Продавец: `.
+Message spans point to the original message text after the prefix, so
+`msg_index`, `local_start`, and `local_end` join keys are unchanged. The
+default encoder path remains unprefixed; the change's encoder selfcheck and
+`--smoke tiny2` cover both modes, prefixed truncation, and local-offset
+preservation.
+
+The role-conditioned tiny2 OOF table is `scores/tiny2_role_oof_train.csv`
+(sha256 `980ce8ce...72268e83`), 39,294 rows and unique location keys matching
+the baseline table, zero fold mismatches, scores in `[6.1e-7, 0.99985]`.
+Truncation counts moved from 3 dialogs / 8 `cls_fallback` candidates (shipped
+tiny2) to 6 / 13 (role-conditioned). `scores/tiny2_oof_train.csv` and
+`scores/tiny2_val.csv` kept their hashes. Full numbers are in
+`openspec/changes/encoder-speaker-role-conditioning/measurements.md`.
+
+At fixed threshold `0.250790` the role-conditioned table scored OOF official
+macro-F1 `0.8236` versus baseline `0.8257` (`-0.0021`): Goods `0.8948`,
+Transport `0.8991`, Realty `0.8394`, Services `0.6610` (`-0.0096` Services
+drop). Paired bootstrap over 19,866 dialogs (10,000 resamples, seed
+`20261215`) gave point delta `-0.0021`, 95% CI `[-0.0089, +0.0046]`,
+`P(delta > 0)=0.274`. Fold seeds `20261213`, `20261214`, `20261215` gave
+deltas `+0.00388`, `-0.00031`, `+0.00463`. The gate failed on macro gain,
+vertical drop, bootstrap direction, and fold-seed direction.
+
+Rollback state at the time: the shipped path stayed on 29-column tiny2-29 with
+`scores/tiny2_oof_train.csv`, `models/tiny2_fulltrain.pt`, `artifacts/tiny2-29`,
+and unchanged `answer.csv` (sha256 `b325227f...27cf97a`).
+`python3 classifier.py --train-only --skip-selfcheck` reproduces threshold
+`0.250790` and OOF official macro-F1 `0.8257`; `predict.py --selfcheck` passes;
+`bert_span_scorer.py --parity-check --device cpu --sample 10` matches
+`scores/tiny2_val.csv` at `max_abs_diff=0.00000018`. Validation was not
+evaluated for the role-conditioned configuration at that time; it was later
+evaluated once under `role-marker-submission` (see current state). No
+dependency or model-family change was introduced.
+
+## Previous state (2026-12-16, change classifier-drop-noisy-features: 29-column tiny2 bundle)
+The classifier feature matrix was pruned from 34 columns / 11 blocks to 29
+columns / 10 blocks by removing five dead or noisy columns:
+`is_phone`, `excl_delivery`, `seller_counter`, `ends_in_hesitation`, and
+`third_party_quote` (the whole `deal_candidate_flags` block). The obsolete
+phone guard was removed from numeric normalization, so long prices such as
+`7500000` stay numeric. Seller acceptance and rejection now match with word
+boundaries, so `Пока нет` / `быстрый интернет` no longer fire embedded
+substrings. The matrix has 26 hand-crafted columns, 2 stage-2 probability
+columns, and 1 encoder score: 29 default / 28 classic columns.
+
+The train-only OOF non-inferiority audit measured fixed-threshold `0.260626`
+macro `0.8240` (`+0.00039` vs the old 34-column baseline `0.8236`), with
+Goods `0.8936`, Transport `0.8970`, Realty `0.8404`, Services `0.6650`.
+At its own OOF threshold `0.250790` the selected macro is `0.8257` with
+Goods `0.8931`, Transport `0.8968`, Realty `0.8421`, Services `0.6706`.
+Services dropped `0.0051` at the fixed threshold, `0.0001` over the design
+limit; this was explicitly accepted by the user as a documented waiver in
+`openspec/changes/classifier-drop-noisy-features/measurements.md`.
+Four-seed fixed deltas were `+0.00039`, `+0.00332`, `+0.00285`, `-0.00022`;
+paired bootstrap 95% CI `[-0.00311, +0.00387]`.
+
+The new bundle is `artifacts/tiny2-29` (29 features, 10 blocks, threshold
+`0.250790`). `answer.csv` was regenerated with it (3,349 rows, 2,104 NONE,
+21 answers changed versus `artifacts/tiny2-34`). Validation was **not** run
+for this configuration; the historical `0.8169` belongs to the previous
+34-column configuration and is not a validation score for `tiny2-29`.
+`artifacts/tiny2-34`, score tables, and encoder checkpoints remain untouched
+for rollback. `features.py` and `predict.py` selfchecks pass; affected report
+notebooks were executed without errors.
+
+## Previous state (2026-12-15, change classifier-f1-uplift-experiments: ModernBERT E1 clears gate)
+Five experiment tracks were implemented behind a train-only OOF scaffold and
+measured at fixed threshold `0.260626` against the `0.8236` baseline. Tracks
+A-D and E2 failed the pre-registered gate; ModernBERT E1 later ran on the
+free GPU and cleared every gate condition. Experiment code was reverted from
+`candidate_recall.py`, `classifier.py`, `features.py`, and
+`bert_span_scorer.py`; `uplift_experiments.py` was removed. The change stays
+open in `openspec/changes/classifier-f1-uplift-experiments/` with the full
+record in its `measurements.md`, and was not synced or archived.
+
+- Track A extended surface reconciliation: `0.8214` (`-0.0022`), recovered 5
+  but lost 17 answers; all three fold seeds negative.
+- Track B vertical-aware: best B2 weights `0.8239` (`+0.0003`); B1 one-hot
+  `0.8230`, B3 combined `0.8213`; Services/vertical-drop and seed checks failed.
+- Track C LightGBM: C1/C2 `0.8230`, C3 sklearn+LightGBM ensemble `0.8241`
+  (`+0.0005`); default LightGBM was deterministic across C2 seeds; gate failed.
+- Track D text providers: D1 `0.8228`, D2 `0.8256` (`+0.0020`), D3 `0.8258`
+  (`+0.0022`); D2/D3 beat noise and had positive bootstrap, but missed `+0.005`
+  and fold-seed direction (2/3 positive).
+- Track E encoder: E1 ModernBERT ran successfully once the local GPU was free
+  and wrote `scores/modernbert_oof_train.csv` (39,294 keys, zero fold
+  mismatches). At fixed threshold `0.260626` it reached **0.8419** macro
+  (`+0.01828`): Goods `0.9100`, Transport `0.9132`, Realty `0.8526`, Services
+  `0.6917`; own threshold `0.293604` gives `0.8432`; bootstrap delta `+0.01828`
+  with 95% interval `[+0.01024, +0.02661]`; fold-seed deltas `+0.02320`,
+  `+0.01555`, `+0.02413`, all positive. E2 tiny2 dialog auxiliary produced
+  `scores/tiny2_dialogaux_oof_train.csv` and `0.8256` (`+0.0020`) but failed
+  the gate on Services drop `0.0051` and fixed gain.
+
+Rollback verification: `python3 classifier.py --train-only` reproduces 34
+columns, threshold `0.260626`, and OOF `0.8236`. `artifacts/tiny2-34`,
+`scores/tiny2_oof_train.csv`, `scores/tiny2_val.csv`, and
+`models/tiny2_fulltrain.pt` are unchanged; `predict.py --selfcheck` passes and
+a full CUDA `data/test.csv` prediction is byte-identical to `answer.csv`
+(3,349 rows). Both experiment-only ignored tables
+(`scores/tiny2_dialogaux_oof_train.csv` and
+`scores/modernbert_oof_train.csv`) are retained as measurement artifacts.
+Validation was never evaluated and remains spent at `0.8169`. ModernBERT
+adoption still requires a separate full-train checkpoint/rebuild and
+validation-budget decision.
+
+## Previous state (2026-12-15, change classifier-dialog-none-reranker: measured negative, rolled back)
+The dialog-relative Stage 4 features (5 columns, 39-column default / 33-column
+classic), the synthetic `NONE` option table, and the LightGBM `4.7.0` listwise
+reranker experiment were implemented, measured on OOF train only, and rejected
+by the pre-registered gate. The experiment code was reverted from `features.py`,
+`classifier.py`, and `predict.py`, and `listwise_experiment.py` was removed.
+The change stays open in `openspec/changes/classifier-dialog-none-reranker/`
+with the full record in its `measurements.md`, and was not synced or archived.
+
+- LightGBM binary control: 39-column fixed-threshold `0.260626` macro `0.8283`
+  vs baseline `0.8236` (`+0.0047`), with a `+0.0036` library delta over the
+  39-column sklearn variant (`0.8246`, `+0.0011`). Neither cleared `+0.005`.
+- Listwise reranker at fixed margin `0`: macro `0.8223` (`-0.0013`), Services
+  `0.6425` (`-0.0276`, over the `0.003` vertical-drop limit). Own margin
+  `-0.286227` gave `0.8249` (`+0.0014`) but still dropped Services by `0.0218`.
+- Three pure-noise option features scored `0.8202` (`-0.0034`); the real
+  listwise model beat noise by `+0.0021` but stayed below baseline.
+- Paired bootstrap over 19,866 dialogs (10,000 resamples, seed `20261215`):
+  delta `-0.0013`, 95% interval `[-0.0087, +0.0061]`, `P(delta > 0)=0.366`.
+- Fold seeds `20261213`, `20261214`, `20261215`: deltas `-0.00242`,
+  `-0.00261`, `+0.00103`; only one of three is positive.
+
+Baseline rollback verification: `python3 classifier.py --train-only`
+reproduces 34 columns, threshold `0.260626`, and OOF official macro-F1
+`0.8236`. `artifacts/tiny2-34` was left untouched (34-column manifest, 11
+baseline blocks), `predict.py --selfcheck` passes, and a full `data/test.csv`
+prediction on CUDA is byte-identical to `answer.csv` (3,349 rows). LightGBM
+remains installed as an unused experimental package; the shipped path does
+not import it. Validation was not evaluated and remains spent at `0.8169`.
+
+## Previous state (2026-12-15, change classifier-ownership-features: measured negative, rolled back)
+The three ownership columns (`retold_price_dialog`, `role_inverted_buyer`,
+`matches_seller_quote`) were implemented as two Stage 2 blocks, measured on
+OOF train only, and rejected by the pre-registered gate. The block changes
+were reverted from `features.py`, `classifier.py`, and `predict.py`; the
+change stays open in `openspec/changes/classifier-ownership-features/` with
+the full record in its `measurements.md`, and was not synced or archived.
+
+- Fixed threshold `0.260626`: 37-column official macro `0.8220` vs baseline
+  `0.8236` (delta `-0.0015`); Services fell `0.6701 -> 0.6610` (`-0.0091`),
+  over the `0.003` vertical-drop limit.
+- Own selected threshold `0.343209`: `0.8248` (`+0.0012` vs baseline), below
+  the `+0.005` gate and secondary to the fixed-threshold result.
+- Three pure-noise columns cost `-0.0032` at the fixed threshold; the real
+  block beat the noise floor by `+0.0017` but still lost to the baseline.
+- Paired bootstrap over 19,866 dialogs (10,000 resamples, seed `20261215`):
+  delta `-0.0015`, 95% interval `[-0.0048, +0.0017]`, `P(delta > 0)=0.176`.
+- Fold seeds `20261213`, `20261214`, `20261215`: deltas `+0.00014`,
+  `+0.00078`, `-0.00262`; the sign did not stay positive.
+
+Baseline rollback verification: `python3 classifier.py --train-only`
+reproduces 34 columns, threshold `0.260626`, and OOF official macro-F1
+`0.8236`. `artifacts/tiny2-34` was left untouched (34-column manifest, 11
+baseline blocks), `predict.py --selfcheck` passes, and a full `data/test.csv`
+prediction on CUDA is byte-identical to `answer.csv` (3,349 rows). Validation
+was not evaluated and remains spent at `0.8169` for the corrected tiny2
+configuration. The rebuild command for the unchanged baseline bundle remains
+`python classifier.py --train-only --save-artifacts artifacts/tiny2-34`.
+
+## Previous state (2026-12-15, change classifier-feature-builder)
 The feature pipeline is now a root-level `features.py` module with one-way imports:
 `features.py` imports only `candidate_recall.py`, pandas, numpy, scikit-learn, and the
 standard library; `classifier.py` imports `features`; `predict.py` imports both and
