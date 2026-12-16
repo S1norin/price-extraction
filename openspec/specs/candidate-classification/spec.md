@@ -37,7 +37,7 @@ The classifier SHALL assign every generated candidate a score in [0, 1] interpre
 
 #### Scenario: Default encoder table is resolved automatically
 - **WHEN** the classifier is run without an encoder score flag and without the classic flag
-- **THEN** it joins the shipped encoder score table and proceeds with the 34-column matrix
+- **THEN** it joins the shipped encoder score table and proceeds with the 29-column matrix
 
 #### Scenario: Missing default encoder table fails loudly
 - **WHEN** the default encoder score table is absent
@@ -45,7 +45,7 @@ The classifier SHALL assign every generated candidate a score in [0, 1] interpre
 
 #### Scenario: Classic fallback is explicit
 - **WHEN** the classifier is run with the classic flag
-- **THEN** the encoder score column is omitted, the matrix uses the classic width, and the run records the encoder score as absent
+- **THEN** the encoder score column is omitted, the matrix uses the 28-column classic width, and the run records the encoder score as absent
 
 #### Scenario: Conflicting scoring flags are rejected
 - **WHEN** the classic flag is combined with an encoder score, validation-score, or model flag, or with artifact saving
@@ -57,7 +57,7 @@ The classifier SHALL assign every generated candidate a score in [0, 1] interpre
 
 #### Scenario: Artifact saving stays encoder-only
 - **WHEN** artifact saving is requested
-- **THEN** the run requires an encoder score table and an encoder checkpoint, resolves their defaults when not overridden, and produces the same 34-column self-contained bundle contract
+- **THEN** the run requires an encoder score table and an encoder checkpoint, resolves their defaults when not overridden, and produces the same 29-column self-contained bundle contract
 
 ### Requirement: Dialog-level answer selection
 The system SHALL select one answer per dialog: the candidate with the highest score if that score exceeds a single global threshold, otherwise NONE. When the highest-scoring candidate above the threshold carries no surface style counted in the distribution mined from train targets, and another above-threshold candidate normalizes to the same numeric value while carrying a counted style, the selected answer SHALL be that counted candidate's surface form (for example spaced versus glued unit abbreviations, or plain versus dotted number forms). When both candidates carry counted styles, the higher score SHALL win. The selected answer SHALL be the candidate's verbatim span text, and reconciliation SHALL NOT change the numeric value chosen or introduce any threshold.
@@ -154,10 +154,10 @@ The per-candidate score SHALL incorporate a dialog-level estimate of the probabi
 - **THEN** it is fitted on train dialog labels only and produced out-of-fold by dialog-grouped cross-validation, and the validation split is still evaluated exactly once with a frozen threshold
 
 ### Requirement: Deal-closure negotiation features
-The per-candidate score SHALL incorporate negotiation-outcome signals that distinguish a dialog where an acceptable price was actually agreed from a price-shopping dialog that never closed: whether the candidate value appears only inside interrogative turns, whether the number sits adjacent to dimension, size, time-slot, or model-number patterns, whether a seller quote was never acknowledged by the buyer, whether the dialog ends in buyer hesitation, and whether the number is a third-party retelling ("someone else said", "I found it for"). These signals SHALL enter the scorer as additional per-candidate features and SHALL NOT act as a hard gate, a second threshold, or a replacement for the existing feature set or answer-selection rule.
+The per-candidate score SHALL incorporate the remaining negotiation-outcome signals that distinguish a dialog where an acceptable price was actually agreed from a price-shopping dialog that never closed: whether the candidate value appears only inside interrogative turns, whether the number sits adjacent to dimension, size, time-slot, or model-number patterns, and whether a seller quote was never acknowledged by the buyer. The end-of-dialog hesitation and third-party retelling columns are excluded from the feature matrix because the audit showed no stable contribution. These signals SHALL enter the scorer as additional per-candidate features and SHALL NOT act as a hard gate, a second threshold, or a replacement for the existing feature set or answer-selection rule.
 
 #### Scenario: Unclosed price-shopping dialogs are down-weighted
-- **WHEN** a NONE dialog contains quoted numbers but the buyer never acknowledged any price and the dialog ends in hesitation
+- **WHEN** a NONE dialog contains quoted numbers and the last seller quote was never acknowledged by the buyer
 - **THEN** its candidates receive lowered scores, reducing the rate at which such dialogs clear the single global threshold
 
 #### Scenario: The features are signals, not rules
@@ -239,3 +239,64 @@ Adding the encoder score column SHALL NOT change the single global threshold pro
 #### Scenario: Answers stay verbatim spans
 - **WHEN** an answer is produced for a dialog
 - **THEN** the answer is the verbatim text of a candidate span produced by the generator, and the encoder contributes no rewriting, normalization, or numeric substitution
+
+### Requirement: Pruned noisy classifier features
+The classifier feature matrix SHALL exclude the removed noisy and obsolete columns `is_phone`, `excl_delivery`, `seller_counter`, `ends_in_hesitation`, and `third_party_quote`, and SHALL omit the `deal_candidate_flags` block. The default encoder path SHALL contain 29 columns made of 26 hand-crafted columns, 2 stage-2 probability columns, and 1 encoder score column. The classic path SHALL contain 28 columns without the encoder score column. The registered block set SHALL contain 10 active blocks, and the relative order of all surviving columns SHALL remain unchanged.
+
+#### Scenario: Removed columns are absent
+- **WHEN** the feature matrix is assembled on any split
+- **THEN** the columns `is_phone`, `excl_delivery`, `seller_counter`, `ends_in_hesitation`, and `third_party_quote` do not exist in the matrix
+
+#### Scenario: Widths and block count match the pruned contract
+- **WHEN** the registry is resolved with the encoder available
+- **THEN** the feature record has 29 ordered columns and 10 active blocks, and the classic resolution has 28 ordered columns and omits only the encoder score and encoder block
+
+#### Scenario: Legacy bundle manifests are rejected
+- **WHEN** prediction receives a bundle whose manifest describes the old 34-column feature order or the removed `deal_candidate_flags` block
+- **THEN** prediction stops with a manifest mismatch error instead of scoring with a shifted feature layout
+
+### Requirement: Numeric normalization has no phone heuristic
+Numeric normalization SHALL NOT classify a digit run as a phone number based on its digit count and leading digit, because input phone numbers are replaced by `<PHONE-#...>` placeholders. A long numeric price such as `7500000` SHALL yield a normal numeric value and numeric shape features such as `value_log10` SHALL be computed for it.
+
+#### Scenario: Long numeric price remains numeric
+- **WHEN** a candidate is `7500000`
+- **THEN** numeric normalization returns 7500000 rather than an unparseable phone value, and the numeric shape feature `value_log10` is finite
+
+#### Scenario: Phone placeholders are not candidates or features
+- **WHEN** a dialog contains `<PHONE-#0>`
+- **THEN** no phone-specific feature column is emitted and the placeholder text is not treated as a numeric price
+
+### Requirement: Word-aware seller reaction matching
+Seller acceptance and rejection signals SHALL match whole tokens rather than arbitrary substrings. Short entries of up to three characters SHALL require token boundaries on both sides, and longer entries SHALL require a boundary at the start while still matching inflected continuations of the same stem. A substring such as `ок` inside `пока` SHALL NOT count as acceptance, and `нет` inside a longer word SHALL NOT count as rejection.
+
+#### Scenario: Embedded accept substring is ignored
+- **WHEN** the next seller message is `Пока нет` and no whole acceptance word is present
+- **THEN** the seller acceptance signal is 0
+
+#### Scenario: Embedded reject substring is ignored
+- **WHEN** the next seller message mentions `быстрый интернет` and no standalone rejection word is present
+- **THEN** the seller rejection signal is 0
+
+#### Scenario: Whole words and inflected stems still match
+- **WHEN** the next seller message contains `Ок` or `согласен` for acceptance, or `дорого` or `не отдам` for rejection
+- **THEN** the corresponding seller reaction signal is 1
+
+### Requirement: Role-marker mode for encoder artifact saving
+
+The classifier SHALL accept an explicit encoder role-marker flag for encoder-backed artifact saving, SHALL record that mode in the saved bundle manifest, and SHALL treat a missing mode as unprefixed. The flag SHALL be rejected when combined with the classic stack or when it has no encoder artifact-saving effect. Threshold selection SHALL continue to use out-of-fold train scores from the configured score table, and the single validation evaluation protocol SHALL remain unchanged.
+
+#### Scenario: Role-mode artifact save records the mode
+- **WHEN** the classifier saves an encoder bundle with the role-marker flag enabled
+- **THEN** the saved manifest records the enabled role-marker mode and the classifier reports the role input mode with the bundle
+
+#### Scenario: Default save remains unprefixed
+- **WHEN** the classifier saves an encoder bundle without the role-marker flag
+- **THEN** the saved manifest records unprefixed mode or omits the field, and existing bundle behavior is preserved
+
+#### Scenario: Conflicting classic and role flags are rejected
+- **WHEN** the classic flag is combined with the role-marker flag
+- **THEN** the run stops with an error instead of selecting a mode silently
+
+#### Scenario: Threshold still comes from out-of-fold role scores
+- **WHEN** the classifier builds a bundle from a role-conditioned out-of-fold score table
+- **THEN** the threshold is selected on those out-of-fold train scores under the existing single-global-threshold protocol, and no validation target is read

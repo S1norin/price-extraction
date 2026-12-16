@@ -33,6 +33,8 @@ TAIL_TOKENS = 128         # last chunk kept; the dialog ending carries the
                           # hesitation signal the deal-closure features use
 _WS = re.compile(r"\s+")  # span text is a whitespace-normalized join of the region
 MSG_SEP = "\n"            # joins messages inside one assembled dialog
+ROLE_BUYER = "Покупатель: "  # speaker-role prefix for side false messages
+ROLE_SELLER = "Продавец: "   # speaker-role prefix for side true messages
 TRUNC_MARK = "[SEP]"      # separator written between the kept head and tail
 FOLDS = 5                 # dialog-grouped folds, matching the classifier's GBM
 
@@ -62,37 +64,46 @@ def candidate_counts(df, word_pattern, tail_pattern) -> tuple[int, int]:
 
 # --------------------------------------------------------- dialog assembly
 
-def assemble_dialog(msgs: list[dict]) -> tuple[str, list[tuple[int, int]]]:
+def assemble_dialog(msgs: list[dict],
+                    role_markers: bool = False) -> tuple[str, list[tuple[int, int]]]:
     """One dialog as a single text plus each message's char range inside it.
 
-    Returns (text, msg_spans), where msg_spans[i] is the (start, end) of
-    message i's own text in `text`. Messages are joined with MSG_SEP and no
-    message text is altered, so a span located inside a message keeps its
-    offsets once shifted by that message's start.
+    When `role_markers` is true, every message is prefixed with its
+    speaker-role marker: `Покупатель: ` for messages with `side` false and
+    `Продавец: ` for messages with `side` true. Returns (text, msg_spans),
+    where msg_spans[i] is the (start, end) of message i's own text after its
+    prefix in `text`. Messages are joined with MSG_SEP and no message text is
+    altered, so a span located inside a message keeps its offsets once
+    shifted by that message's text start.
     """
     parts: list[str] = []
     spans: list[tuple[int, int]] = []
     cursor = 0
     for m in msgs:
         text = m.get("text", "") or ""
-        spans.append((cursor, cursor + len(text)))
-        parts.append(text)
-        cursor += len(text) + len(MSG_SEP)
+        prefix = ((ROLE_SELLER if m.get("side") else ROLE_BUYER)
+                  if role_markers else "")
+        parts.append(prefix + text)
+        start = cursor + len(prefix)
+        spans.append((start, start + len(text)))
+        cursor += len(prefix) + len(text) + len(MSG_SEP)
     return MSG_SEP.join(parts), spans
 
 
-def dialog_records(msgs: list[dict], word_pattern, tail_pattern) -> list[dict]:
+def dialog_records(msgs: list[dict], word_pattern, tail_pattern,
+                   role_markers: bool = False) -> list[dict]:
     """Per-candidate records for one dialog, with offsets global to the
     assembled dialog text.
 
     Each record carries the verbatim span, the buyer message index, that
-    message's char range, the span's start/end inside the assembled text, and
-    `local_start`/`local_end`, the offsets inside the buyer message. The local
-    pair is the join key the classifier uses: it comes straight from
-    `dialog_candidates_pos` and truncation never changes it, while the global
-    pair shifts when a dialog is reduced for the encoder.
+    message's text char range after its optional role prefix, the span's
+    start/end inside the assembled text, and `local_start`/`local_end`, the
+    offsets inside the buyer message. The local pair is the join key the
+    classifier uses: it comes straight from `dialog_candidates_pos` and
+    truncation never changes it, while the global pair shifts when a dialog is
+    reduced for the encoder.
     """
-    text, msg_spans = assemble_dialog(msgs)
+    text, msg_spans = assemble_dialog(msgs, role_markers=role_markers)
     out: list[dict] = []
     for span, mi, s, e in cr.dialog_candidates_pos(msgs, word_pattern, tail_pattern):
         msg_start, _ = msg_spans[mi]
@@ -212,7 +223,8 @@ NONE = "NONE"
 
 def encode_dialogs(df, word_pattern, tail_pattern, encoder_name: str,
                    stats: dict | None = None,
-                   max_width: int | None = None) -> list[dict]:
+                   max_width: int | None = None,
+                   role_markers: bool = False) -> list[dict]:
     """Tokenize every dialog of a split once, with its candidates and labels.
 
     Returns one dict per dialog holding the token ids, the token character
@@ -230,13 +242,14 @@ def encode_dialogs(df, word_pattern, tail_pattern, encoder_name: str,
     if stats is not None:
         stats.update(truncated=0, hard_trim=0, cls_fallback=0)
     for row in df.itertuples():
-        text, _ = assemble_dialog(row.msgs)
+        text, _ = assemble_dialog(row.msgs, role_markers=role_markers)
         raw_target = getattr(row, "target", NONE)
         if raw_target is None or (isinstance(raw_target, float) and raw_target != raw_target):
             target = NONE
         else:
             target = str(raw_target).strip()
-        records = dialog_records(row.msgs, word_pattern, tail_pattern)
+        records = dialog_records(row.msgs, word_pattern, tail_pattern,
+                                 role_markers=role_markers)
 
         ids, offsets = _token_pairs(tokenizer, text)
         row_cap = min(cfg["max_len"], max_width) if max_width else cfg["max_len"]
@@ -614,7 +627,7 @@ def write_table(rows: list[dict], path: str) -> None:
 def run_oof(encoder: str, out_path: str, epochs: int = 3, lr: float = 3e-5,
             batch_size: int | None = None, seed: int = 20261213,
             limit: int | None = None, device: str | None = None,
-            max_width: int = 2048,
+            max_width: int = 2048, role_markers: bool = False,
             log=print) -> list[dict]:
     """Out-of-fold train-side scores for one encoder (design decision 5).
 
@@ -633,10 +646,12 @@ def run_oof(encoder: str, out_path: str, epochs: int = 3, lr: float = 3e-5,
         train = train.head(limit)
     stats: dict = {}
     examples = encode_dialogs(train, wp, tp, encoder, stats,
-                              max_width=max_width if device == 'cuda' else None)
+                              max_width=max_width if device == 'cuda' else None,
+                              role_markers=role_markers)
     folds = dialog_fold_map(train.chat_id)
     log(f"[oof] encoder={encoder} device={device} dialogs={len(examples)} "
-        f"truncated={stats['truncated']} cls_fallback={stats['cls_fallback']}")
+        f"role_markers={role_markers} truncated={stats['truncated']} "
+        f"cls_fallback={stats['cls_fallback']}")
 
     rows: list[dict] = []
     for fold in range(FOLDS):
@@ -718,7 +733,7 @@ def score_dialogs(df, word_pattern, tail_pattern, encoder: str,
                   model_path: str | None = None, device: str | None = None,
                   max_width: int = 2048, fold: int = -1,
                   log=print, split_label: str | None = None,
-                  model=None) -> list[dict]:
+                  model=None, role_markers: bool = False) -> list[dict]:
     """Score one in-memory dialog DataFrame without writing a score table.
 
     The checkpoint is loaded once (or a pre-loaded model is reused), the
@@ -729,7 +744,8 @@ def score_dialogs(df, word_pattern, tail_pattern, encoder: str,
     resolved = resolve_device(device)
     stats: dict = {}
     examples = encode_dialogs(df, word_pattern, tail_pattern, encoder, stats,
-                              max_width=max_width if resolved == "cuda" else None)
+                              max_width=max_width if resolved == "cuda" else None,
+                              role_markers=role_markers)
     if log:
         label = split_label if split_label is not None else "memory"
         log(f"[score] encoder={encoder} split={label} device={resolved} "
@@ -745,7 +761,8 @@ def score_dialogs(df, word_pattern, tail_pattern, encoder: str,
 
 def score_split(encoder: str, split: str, out_path: str, model_path: str,
                 device: str | None = None, max_width: int = 2048,
-                fold: int = -1, log=print) -> list[dict]:
+                fold: int = -1, role_markers: bool = False,
+                log=print) -> list[dict]:
     """Score one already-labeled split with a saved encoder, no training.
 
     Used for the val table and for the test split. No target from the scored
@@ -755,7 +772,7 @@ def score_split(encoder: str, split: str, out_path: str, model_path: str,
     df = cr.load_split(split)
     rows = score_dialogs(df, wp, tp, encoder, model_path, device=device,
                          max_width=max_width, fold=fold, log=log,
-                         split_label=split)
+                         split_label=split, role_markers=role_markers)
     write_table(rows, out_path)
     log(f"[score] wrote {len(rows)} rows to {out_path}")
     return rows
@@ -771,6 +788,7 @@ def parity_check(encoder: str = "tiny2",
                  sample: int = PARITY_SAMPLE,
                  device: str | None = None,
                  tolerance: float = PARITY_TOLERANCE,
+                 role_markers: bool = False,
                  log=print) -> float:
     """Compare live encoder scoring against the existing offline val table.
 
@@ -787,7 +805,8 @@ def parity_check(encoder: str = "tiny2",
     sample_df = raw.head(sample)
     rows = score_dialogs(sample_df, wp, tp, encoder, model_path,
                          device=device, fold=-1, log=log,
-                         split_label=f"parity-val-head{sample}")
+                         split_label=f"parity-val-head{sample}",
+                         role_markers=role_markers)
     table = pd.read_csv(table_path, dtype={"chat_id": str})
     sample_ids = {str(c) for c in sample_df.chat_id}
     table = table[table.chat_id.astype(str).isin(sample_ids)]
@@ -810,7 +829,8 @@ def parity_check(encoder: str = "tiny2",
             f"offline table {table_path} has {len(extra)} extra row(s) not scored live: "
             f"{extra[:3]}")
     max_diff = max(diffs) if diffs else 0.0
-    print(f"[parity] encoder={encoder} dialogs={len(sample_df)} rows={len(rows)} "
+    print(f"[parity] encoder={encoder} role_markers={role_markers} "
+          f"dialogs={len(sample_df)} rows={len(rows)} "
           f"max_abs_diff={max_diff:.8f} tolerance={tolerance:g} -> "
           f"{'OK' if max_diff <= tolerance else 'FAIL'}")
     assert diffs, "parity sample produced no candidate rows"
@@ -823,7 +843,7 @@ def score_val(encoder: str, out_path: str, epochs: int = 3, lr: float = 3e-5,
             batch_size: int | None = None, seed: int = 20261213,
             limit: int | None = None, device: str | None = None,
             max_width: int = 2048, save_to: str | None = None,
-            log=print) -> list[dict]:
+            role_markers: bool = False, log=print) -> list[dict]:
     """Score the validation split with one encoder trained on all of train.
 
     Early stopping still uses a dialog-disjoint 10% slice from inside train, so
@@ -838,9 +858,11 @@ def score_val(encoder: str, out_path: str, epochs: int = 3, lr: float = 3e-5,
     val = cr.load_split("val")
     stats: dict = {}
     train_ex = encode_dialogs(train, wp, tp, encoder, stats,
-                              max_width=max_width if device == 'cuda' else None)
+                              max_width=max_width if device == 'cuda' else None,
+                              role_markers=role_markers)
     val_ex = encode_dialogs(val, wp, tp, encoder,
-                            max_width=max_width if device == 'cuda' else None)
+                            max_width=max_width if device == 'cuda' else None,
+                            role_markers=role_markers)
     pool_ids = list(dict.fromkeys(ex["chat_id"] for ex in train_ex))
     stop_ids = set(pool_ids[:max(1, len(pool_ids) // 10)])
     stop_ex = [ex for ex in train_ex if ex["chat_id"] in stop_ids]
@@ -889,26 +911,50 @@ def selfcheck() -> None:
     """Workstream 1 checks: assembly, offset remapping, and the fold map."""
     _, wp, tp = load_patterns()
 
-    # 1.2 assembly: messages reproduced in order, spans resolve verbatim
-    for fx, msgs in enumerate(_fixtures()):
-        text, spans = assemble_dialog(msgs)
-        assert len(spans) == len(msgs)
-        for i, m in enumerate(msgs):
-            body = m.get("text", "") or ""
-            s, e = spans[i]
-            assert text[s:e] == body, f"fixture {fx} msg {i} does not resolve"
-        for rec in dialog_records(msgs, wp, tp):
-            # 39,317 of the 39,412 train candidates resolve verbatim; the other
-            # 95 join a multi-token run with single spaces while the offsets
-            # cover the verbatim region, so those compare equal only after the
-            # same whitespace normalization on both sides
-            slice_text = text[rec["start"]:rec["end"]]
-            assert (_WS.sub(" ", slice_text).strip()
-                    == _WS.sub(" ", rec["span"]).strip()), \
-                f"fixture {fx} span does not resolve at its offsets: " \
-                f"{slice_text!r} != {rec['span']!r}"
-    print("[selfcheck 1.2] assembly reproduces messages in order and "
-          "every candidate span resolves at its offsets")
+    # 1.2 assembly: messages reproduced in order with and without role
+    # prefixes, spans resolve verbatim, and local join keys match candidate_recall
+    roles_seen = set()
+    for role_markers in (False, True):
+        for fx, msgs in enumerate(_fixtures()):
+            text, spans = assemble_dialog(msgs, role_markers=role_markers)
+            assert len(spans) == len(msgs)
+            expected = MSG_SEP.join(
+                ((ROLE_SELLER if m.get("side") else ROLE_BUYER)
+                 if role_markers else "") + (m.get("text", "") or "")
+                for m in msgs)
+            assert text == expected, (
+                f"fixture {fx} assembly differs (role_markers={role_markers})")
+            for i, m in enumerate(msgs):
+                body = m.get("text", "") or ""
+                s, e = spans[i]
+                assert text[s:e] == body, f"fixture {fx} msg {i} does not resolve"
+                if role_markers:
+                    marker = ROLE_SELLER if m.get("side") else ROLE_BUYER
+                    roles_seen.add(marker)
+                    assert text[s - len(marker):s] == marker, \
+                        f"fixture {fx} msg {i} lacks its role marker before the text"
+            records = dialog_records(msgs, wp, tp, role_markers=role_markers)
+            positions = cr.dialog_candidates_pos(msgs, wp, tp)
+            assert len(records) == len(positions)
+            for rec, (_, mi, ls, le) in zip(records, positions):
+                assert rec["msg_index"] == mi, f"fixture {fx} message index changed"
+                assert (rec["local_start"], rec["local_end"]) == (ls, le), \
+                    f"fixture {fx} local offsets differ from candidate_recall"
+                assert rec["start"] == rec["msg_start"] + ls
+                assert rec["end"] == rec["msg_start"] + le
+                # 39,317 of the 39,412 train candidates resolve verbatim; the
+                # other 95 join a multi-token run with single spaces while the
+                # offsets cover the verbatim region, so those compare equal
+                # only after the same whitespace normalization on both sides
+                slice_text = text[rec["start"]:rec["end"]]
+                assert (_WS.sub(" ", slice_text).strip()
+                        == _WS.sub(" ", rec["span"]).strip()), \
+                    f"fixture {fx} span does not resolve at its offsets: " \
+                    f"{slice_text!r} != {rec['span']!r}"
+    assert roles_seen == {ROLE_BUYER, ROLE_SELLER}, roles_seen
+    print("[selfcheck 1.2] assembly reproduces messages in order with and "
+          "without speaker-role prefixes, and every candidate span resolves "
+          "at its offsets with unchanged local join keys")
 
     # 1.3 truncation: short dialog untouched, head/tail kept, gap unscoreable
     short = "За 12 тысяч заберу."
@@ -944,6 +990,32 @@ def selfcheck() -> None:
     print("[selfcheck 1.3] head and tail chunks survive truncation with "
           "offsets that resolve, and a span across the dropped middle is "
           "refused instead of mis-scored")
+
+    # 1.3a prefixed dialog truncation: role markers shift global offsets only,
+    # and a kept tail candidate still remaps to its own characters
+    long_msgs = [
+        {"side": True, "text": "Здравствуйте, актуально, цена 4 500 000."},
+        {"side": False, "text": " ".join(f"слово{i}" for i in range(400))},
+        {"side": False, "text": " ".join(f"хвост{i}" for i in range(300))
+                                + " за 3 800 000 тыс сейчас"},
+        {"side": True, "text": "Хорошо, жду вашего решения."},
+    ]
+    ptext, pspans = assemble_dialog(long_msgs, role_markers=True)
+    assert ptext.startswith(ROLE_SELLER) and f"{MSG_SEP}{ROLE_BUYER}" in ptext
+    poffs = char_offsets(ptext)
+    pt = truncate_head_tail(ptext, poffs, max_tokens=64, head=32, tail=32)
+    assert pt.dropped
+    precs = dialog_records(long_msgs, wp, tp, role_markers=True)
+    p_tail = next(r for r in precs if r["span"] == "3 800 000")
+    p_kept = remap_record(p_tail, pt)
+    assert p_kept is not None, "prefixed tail candidate should be scoreable"
+    assert pt.text[p_kept["start"]:p_kept["end"]] == "3 800 000", \
+        "remapped prefixed tail offsets must point at the same characters"
+    assert (p_kept["msg_index"], p_kept["local_start"], p_kept["local_end"]) == \
+        (p_tail["msg_index"], p_tail["local_start"], p_tail["local_end"]), \
+        "truncation must not change the message-local join key"
+    print("[selfcheck 1.3a] prefixed dialogs remap a kept tail candidate to "
+          "its original text and keep the message-local join key")
 
     # 1.3b encode_dialogs with truncation: kept spans keep token indices, a
     # dropped-middle span falls back to [CLS], and hard trim does not crash.
@@ -990,21 +1062,25 @@ def selfcheck() -> None:
     saved_transformers = sys.modules.get("transformers")
     sys.modules["transformers"] = fake_transformers
     try:
-        stats = {}
-        examples = encode_dialogs(long_df, wp, tp, "tiny2", stats)
-        assert stats["truncated"] == 1 and stats["hard_trim"] == 0, stats
-        by_span = {rec["span"]: len(idx) for rec, idx, _ in examples[0]["spans"]}
-        assert by_span["1000"] > 0 and by_span["3000"] > 0, by_span
-        assert by_span["2000"] == 0, by_span
-        assert stats["cls_fallback"] == 1, stats
+        for role_markers in (False, True):
+            stats = {}
+            examples = encode_dialogs(long_df, wp, tp, "tiny2", stats,
+                                      role_markers=role_markers)
+            assert stats["truncated"] == 1 and stats["hard_trim"] == 0, stats
+            by_span = {rec["span"]: len(idx) for rec, idx, _ in examples[0]["spans"]}
+            assert by_span["1000"] > 0 and by_span["3000"] > 0, by_span
+            assert by_span["2000"] == 0, by_span
+            assert stats["cls_fallback"] == 1, stats
 
-        _FakeTok.sep_tokens = 200
-        stats_trim = {}
-        trimmed = encode_dialogs(long_df, wp, tp, "tiny2", stats_trim)
-        assert stats_trim["truncated"] == 1 and stats_trim["hard_trim"] == 1, stats_trim
-        trimmed_by_span = {rec["span"]: len(idx)
-                           for rec, idx, _ in trimmed[0]["spans"]}
-        assert trimmed_by_span["1000"] > 0, trimmed_by_span
+            _FakeTok.sep_tokens = 200
+            stats_trim = {}
+            trimmed = encode_dialogs(long_df, wp, tp, "tiny2", stats_trim,
+                                     role_markers=role_markers)
+            assert stats_trim["truncated"] == 1 and stats_trim["hard_trim"] == 1, stats_trim
+            trimmed_by_span = {rec["span"]: len(idx)
+                               for rec, idx, _ in trimmed[0]["spans"]}
+            assert trimmed_by_span["1000"] > 0, trimmed_by_span
+            _FakeTok.sep_tokens = 1
     finally:
         if saved_transformers is None:
             sys.modules.pop("transformers", None)
@@ -1043,7 +1119,8 @@ def main() -> None:
             table_path=_opt("--parity-table", "scores/tiny2_val.csv", str),
             sample=_opt("--sample", PARITY_SAMPLE, int),
             device=_opt("--device", None, str) or None,
-            tolerance=_opt("--tolerance", PARITY_TOLERANCE, float))
+            tolerance=_opt("--tolerance", PARITY_TOLERANCE, float),
+            role_markers="--role-markers" in sys.argv)
         return
 
     train, wp, tp = load_patterns()
@@ -1060,7 +1137,8 @@ def main() -> None:
 
     if "--tokenizer" in sys.argv:
         name = sys.argv[sys.argv.index("--tokenizer") + 1]
-        report_truncation(train, name)
+        report_truncation(train, name,
+                          role_markers="--role-markers" in sys.argv)
     else:
         print("[truncation] skipped: pass --tokenizer <hf name> to report the "
               "truncated-dialog count under real subword tokenization")
@@ -1076,7 +1154,8 @@ def main() -> None:
                 batch_size=_opt("--batch", None, int),
                                 max_width=min(mt, bt),
                 limit=(_opt("--limit", None, int) or None),
-                device=_opt("--device", None, str) or None)
+                device=_opt("--device", None, str) or None,
+                role_markers="--role-markers" in sys.argv)
 
     if "--val" in sys.argv:
         name = sys.argv[sys.argv.index("--val") + 1]
@@ -1087,7 +1166,8 @@ def main() -> None:
                 batch_size=_opt("--batch", None, int),
                                 max_width=min(mt, bt),
                 save_to=_opt("--save-model", f"models/{name}_fulltrain.pt", str),
-                device=_opt("--device", None, str) or None)
+                device=_opt("--device", None, str) or None,
+                role_markers="--role-markers" in sys.argv)
 
     if "--score-split" in sys.argv:
         # score val or test with an encoder already saved by --val; no training,
@@ -1100,7 +1180,8 @@ def main() -> None:
                     _opt("--out", f"scores/{name}_{split}.csv", str),
                     _opt("--model", f"models/{name}_fulltrain.pt", str),
                     max_width=min(mt, bt),
-                    device=_opt("--device", None, str) or None)
+                    device=_opt("--device", None, str) or None,
+                    role_markers="--role-markers" in sys.argv)
 
     if "--smoke" in sys.argv:
         nxt = (sys.argv[sys.argv.index("--smoke") + 1]
@@ -1122,6 +1203,21 @@ def smoke(encoder: str, dialogs: int = 24) -> None:
 
     train, wp, tp = load_patterns()
     priced = train[train.target != NONE].head(dialogs)
+    first = priced.iloc[0]
+    first_text, first_spans = assemble_dialog(first.msgs)
+    expected = MSG_SEP.join(m.get("text", "") or "" for m in first.msgs)
+    assert first_text == expected, "default smoke dialog must stay unprefixed"
+    for i, m in enumerate(first.msgs):
+        s, e = first_spans[i]
+        assert first_text[s:e] == (m.get("text", "") or "")
+    prefixed_text, prefixed_spans = assemble_dialog(first.msgs, role_markers=True)
+    prefixed_expected = MSG_SEP.join(
+        (ROLE_SELLER if m.get("side") else ROLE_BUYER)
+        + (m.get("text", "") or "") for m in first.msgs)
+    assert prefixed_text == prefixed_expected, "role-marker smoke dialog is not prefixed"
+    for i, m in enumerate(first.msgs):
+        s, e = prefixed_spans[i]
+        assert prefixed_text[s:e] == (m.get("text", "") or "")
     stats: dict = {}
     examples = encode_dialogs(priced, wp, tp, encoder, stats)
     n_candidates = sum(len(ex["spans"]) for ex in examples)
@@ -1158,12 +1254,41 @@ def smoke(encoder: str, dialogs: int = 24) -> None:
         text = by_id[r["chat_id"]][r["msg_index"]].get("text", "") or ""
         assert norm(text[r["span_start"]:r["span_end"]]) == norm(r["span"]), \
             "table offsets must resolve to the candidate span inside the message"
+
+    # a prefixed dialog past the encoder ceiling is truncated by head-plus-tail
+    # and still yields joinable rows for its kept tail candidate
+    import pandas as pd
+
+    long_msgs = [
+        {"side": True, "text": "Здравствуйте, актуально, цена 5 000 000."},
+        {"side": False, "text": " ".join("слово" for _ in range(2400))
+                             + " за 3 800 000 заберу."},
+        {"side": True, "text": "Хорошо."},
+    ]
+    long_df = pd.DataFrame({"chat_id": [f"{first.chat_id}-long"],
+                            "vertical": [first.vertical],
+                            "msgs": [long_msgs]})
+    long_stats: dict = {}
+    long_examples = encode_dialogs(long_df, wp, tp, encoder, long_stats,
+                                   role_markers=True)
+    assert long_stats["truncated"] == 1, long_stats
+    long_rows = score_examples(model, long_examples, device, fold, encoder,
+                               2048 if device == "cuda" else None)
+    assert long_rows, "truncated dialog produced no candidate rows"
+    for r in long_rows:
+        text = long_msgs[r["msg_index"]].get("text", "") or ""
+        assert norm(text[r["span_start"]:r["span_end"]]) == norm(r["span"]), \
+            "truncated table offsets must resolve inside the message text"
+    print(f"[smoke:{encoder}] truncated prefixed dialog kept "
+          f"{len(long_rows)} joinable row(s), "
+          f"cls_fallback={long_stats['cls_fallback']}")
     write_table(rows, f"scores/smoke_{encoder}.csv")
     print(f"[smoke:{encoder}] wrote {len(rows)} unique rows to "
           f"scores/smoke_{encoder}.csv")
 
 
-def report_truncation(df, tokenizer_name: str) -> None:
+def report_truncation(df, tokenizer_name: str,
+                      role_markers: bool = False) -> None:
     """How many dialogs lose characters to head-plus-tail truncation, and how
     many candidates fall in the dropped middle and become unscoreable."""
     from transformers import AutoTokenizer
@@ -1175,8 +1300,8 @@ def report_truncation(df, tokenizer_name: str) -> None:
     n_candidates = 0
     longest = 0
     for row in df.itertuples():
-        records = dialog_records(row.msgs, wp, tp)
-        text, _ = assemble_dialog(row.msgs)
+        records = dialog_records(row.msgs, wp, tp, role_markers=role_markers)
+        text, _ = assemble_dialog(row.msgs, role_markers=role_markers)
         longest = max(longest, len(tokenizer(text, add_special_tokens=False)["input_ids"]))
         trunc = truncate_head_tail(text, tokenizer_offsets(tokenizer, text))
         if trunc.dropped:

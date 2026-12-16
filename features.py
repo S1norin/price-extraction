@@ -3,8 +3,9 @@
 This module owns feature vocabularies, numeric normalization, vertical priors,
 named text views, train-fitted feature providers, the block registry, and the
 shared feature assembly used by training, validation, and prediction. It stays
-torch-free and imports only pandas, numpy, scikit-learn, the standard library,
-and `candidate_recall`.
+torch-free and CPU-only and imports pandas, numpy, scikit-learn, the standard
+library, and `candidate_recall`; optional boosting libraries are not imported,
+and bundle manifests record pinned library versions and the model family.
 """
 
 from __future__ import annotations
@@ -52,7 +53,6 @@ QUANTITY_WORDS = [
 
 # Exclusion frames: what the task rules exclude as an answer.
 EXCL_DISCOUNT = ["скидк", "уступк", "сбавк", "дисконт"]
-EXCL_DELIVERY = ["доставк", "сдэк", "пересыл", "отправк", "курьер"]
 EXCL_TRADEIN = ["обмен", "обменя", "доплат", "трейд", "подмен"]
 
 # Seller reaction vocabulary (features, not hard filters: the task counts a
@@ -60,16 +60,6 @@ EXCL_TRADEIN = ["обмен", "обменя", "доплат", "трейд", "п�
 REJECT_WORDS = ["дорого", "дороговато", "нет", "не отдам", "снизь", "мало"]
 ACCEPT_WORDS = ["давай", "ок", "окей", "соглас", "договор", "уговор",
                 "по рукам", "беру", "иду на"]
-
-# Deal-closure / negotiation-outcome vocabulary (classifier-deal-closure design
-# decision 2: hand-written from this project's own autopsy of the Services false
-# prices, never taken from the public reference solutions).
-# Hesitation markers that end a price-shopping dialog without a deal.
-HESITATION_WORDS = ["подумаю", "подумаем", "передумаю", "посмотрю",
-                    "подосмотрю", "извините", "спасибо"]
-# Retelling markers: the number belongs to somebody else's deal.
-RETOLD_WORDS = ["нашёл", "нашел", "у другого", "один написал",
-                "говорили", "по объявлениям"]
 # Dimension flanks ('120х90') and glued measure units ('35 кг', '10см').
 DIM_SEPARATOR = re.compile(r"\d\s*[хx×]\s*\d")
 MEASURE_UNITS = ("мм", "см", "кг", "мл", "м", "л")   # longest first
@@ -99,11 +89,11 @@ CURRENCY = {
 CURRENCY_SYMBOLS = "₽$€£¥"
 
 BASE_FEATURES = [
-    "value_log10", "log_gap_prior", "in_prior_range", "is_phone",
+    "value_log10", "log_gap_prior", "in_prior_range",
     "is_word_only", "has_mult", "roundness", "n_digits",
-    "offer_frame", "quantity_trap", "excl_discount", "excl_delivery",
+    "offer_frame", "quantity_trap", "excl_discount",
     "excl_tradein", "interrogative", "seller_echo", "seller_reject",
-    "seller_accept", "seller_counter", "value_rank_frac", "is_dialog_max",
+    "seller_accept", "value_rank_frac", "is_dialog_max",
     "log_scale_gap", "msg_pos_frac",
 ]
 
@@ -112,8 +102,7 @@ STAGE2_FEATURES = ["context_score", "dialog_prior"]
 
 # deal-closure (classifier-deal-closure) appended columns, design decision 1
 DEAL_FEATURES = ["value_in_question", "dimension_adjacent", "time_slot",
-                 "model_number", "no_buyer_ack", "ends_in_hesitation",
-                 "third_party_quote"]
+                 "model_number", "no_buyer_ack"]
 
 # cross-candidate (classifier-cross-candidate-features) appended columns:
 # the buyer's last numeric turn and the verbatim span length. Both are
@@ -121,7 +110,7 @@ DEAL_FEATURES = ["value_in_question", "dimension_adjacent", "time_slot",
 CROSS_CANDIDATE_FEATURES = ["is_last_price_turn", "surface_len"]
 
 # The deal-closure and cross-candidate columns are part of the hand-crafted
-# matrix built by the staged blocks (22 base names -> 29 -> 31).
+# matrix built by the staged blocks (19 base names -> 24 -> 26).
 FEATURES = BASE_FEATURES + DEAL_FEATURES + CROSS_CANDIDATE_FEATURES
 SCORE_COLUMN = "encoder_score"
 
@@ -135,16 +124,8 @@ KNOWN_RESOURCES = ("vocab", "priors")
 
 # ---------------------------------------------------------- numeric semantics
 
-def _looks_like_phone(compact: str) -> bool:
-    """7+ digit runs starting with 8/7/+ are phone numbers, not prices."""
-    digits = re.sub(r"\D", "", compact)
-    if len(digits) < 7:
-        return False
-    return compact.startswith("+") or digits[0] in "78"
-
-
 def normalize_value(span: str, after: str = "") -> tuple:
-    """(normalized value or None, is_phone, is_word_only, has_multiplier).
+    """(normalized value or None, is_word_only, has_multiplier).
 
     Handles decimal commas ('12,5'), grouping dots ('1.430.000', '700.000'),
     glued units ('200т', '20к'), trailing currency ('1000 руб.') and units
@@ -152,12 +133,9 @@ def normalize_value(span: str, after: str = "") -> tuple:
     """
     s = span.replace("\xa0", " ").strip()
     if not s:
-        return None, False, False, False
-    compact = re.sub(r"[\s\-()]", "", s)
-    if _looks_like_phone(compact):
-        return None, True, False, False
+        return None, False, False
     if not re.search(r"\d", s):
-        return None, False, True, False
+        return None, True, False
 
     tokens = [tok for tok in s.split() if tok]
     mult = 1.0
@@ -237,10 +215,10 @@ def normalize_value(span: str, after: str = "") -> tuple:
     try:
         value = float(num) * mult
     except ValueError:
-        return None, False, False, has_mult
+        return None, False, has_mult
     if value <= 0:
-        return None, False, False, has_mult
-    return value, False, False, has_mult
+        return None, False, has_mult
+    return value, False, has_mult
 
 
 def roundness(value) -> float:
@@ -265,7 +243,7 @@ def mine_vertical_priors(train_df: pd.DataFrame) -> dict:
     for row in train_df.itertuples():
         if row.target == NONE:
             continue
-        val, _, _, _ = normalize_value(str(row.target).strip())
+        val, _, _ = normalize_value(str(row.target).strip())
         if val is not None and val > 0:
             by_vert[row.vertical].append(val)
     priors = {}
@@ -394,7 +372,6 @@ def frame_features(msg_text: str, s: int, e: int) -> dict:
         "offer_frame": int(_any_word(window, OFFER_WORDS) or bool(OFFER_PREP.search(window))),
         "quantity_trap": _any_word(window, QUANTITY_WORDS),
         "excl_discount": _any_word(window, EXCL_DISCOUNT),
-        "excl_delivery": _any_word(window, EXCL_DELIVERY),
         "excl_tradein": _any_word(window, EXCL_TRADEIN),
         "interrogative": int("?" in msg_text or "؟" in msg_text),
     }
@@ -495,8 +472,8 @@ def _seller_numeric_values(text: str) -> set:
     """Normalized values of every digit run in a seller message."""
     vals = set()
     for m in cr.RUN.finditer(text):
-        v, is_phone, _, _ = normalize_value(m.group(0).strip())
-        if v is not None and not is_phone:
+        v, _, _ = normalize_value(m.group(0).strip())
+        if v is not None:
             vals.add(v)
     return vals
 
@@ -508,6 +485,9 @@ def _value_matches(a: float, b: float) -> bool:
 ACCEPT_PATTERNS = tuple(
     re.compile(r"(?<![\w])" + re.escape(w) + (r"(?![\w])" if len(w) <= 3 else ""))
     for w in ACCEPT_WORDS)
+REJECT_PATTERNS = tuple(
+    re.compile(r"(?<![\w])" + re.escape(w) + (r"(?![\w])" if len(w) <= 3 else ""))
+    for w in REJECT_WORDS)
 
 
 def _has_accept(text_low: str) -> bool:
@@ -515,6 +495,11 @@ def _has_accept(text_low: str) -> bool:
     bare substring matching would read the 'ок' inside 'покупала' as
     agreement)."""
     return any(p.search(text_low) for p in ACCEPT_PATTERNS)
+
+
+def _has_reject(text_low: str) -> bool:
+    """True when a message carries a rejection word (word-aware match)."""
+    return any(p.search(text_low) for p in REJECT_PATTERNS)
 
 
 def _accept_after(msgs: list, texts: list, i: int) -> int:
@@ -526,37 +511,17 @@ def _accept_after(msgs: list, texts: list, i: int) -> int:
     return 0
 
 
-def dialog_deal_structure(msgs: list, texts: list) -> tuple:
+def dialog_deal_structure(msgs: list, texts: list) -> int:
     """Dialog-level negotiation state shared by one dialog's candidates.
 
-    Returns (no_buyer_ack, hesitation_at_end, accept_suffix): no_buyer_ack is 1
-    when the last seller message carrying a number was never acknowledged by a
-    later buyer message; hesitation_at_end is 1 when the last buyer message
-    carries a hesitation marker; accept_suffix[i] is 1 when some message after
-    msg index i carries an acceptance word.
+    Returns no_buyer_ack: 1 when the last seller message carrying a number was
+    never acknowledged by a later buyer message.
     """
-    buyer_idx = [j for j, m in enumerate(msgs) if m.get("side") is not True]
-    last_buyer = texts[buyer_idx[-1]].lower() if buyer_idx else ""
-    hesitation = int(any(w in last_buyer for w in HESITATION_WORDS))
-    # (hesitation markers are long enough that a plain substring test is safe)
-
     last_quote = -1
     for j, m in enumerate(msgs):
         if m.get("side") is True and _seller_numeric_values(texts[j]):
             last_quote = j
-    no_ack = int(last_quote >= 0 and not _accept_after(msgs, texts, last_quote))
-    accept_suffix = [_accept_after(msgs, texts, i) for i in range(len(msgs))]
-
-    return no_ack, hesitation, accept_suffix
-
-
-def _buyer_digit_values(text: str) -> list:
-    vals = []
-    for m in cr.RUN.finditer(text):
-        v, is_phone, _, _ = normalize_value(m.group(0).strip())
-        if v is not None and not is_phone:
-            vals.append(v)
-    return vals
+    return int(last_quote >= 0 and not _accept_after(msgs, texts, last_quote))
 
 
 # --------------------------------------------------------------- dialog batch
@@ -875,8 +840,6 @@ class _DialogState:
     cand_meta: list
     dialog_max: float | None
     no_buyer_ack: int
-    hesitation: int
-    accept_suffix: list
 
 
 class _BuildContext:
@@ -899,23 +862,21 @@ class _BuildContext:
         cand_vals, cand_meta = [], []
         for span, mi, s, e in cands:
             after = texts[mi][e:e + 12] if mi < n_msgs else ""
-            v, is_phone, is_word, has_mult = normalize_value(span, after)
-            cand_vals.append(None if is_phone else v)
+            v, is_word, has_mult = normalize_value(span, after)
+            cand_vals.append(v)
             cand_meta.append({
                 "span": span, "mi": mi, "s": s, "e": e,
                 "text": texts[mi] if mi < len(texts) else "",
-                "after": after, "v": v, "is_phone": is_phone,
+                "after": after, "v": v,
                 "is_word": is_word, "has_mult": has_mult,
             })
         numeric_vals = [v for v in cand_vals if v is not None]
         dialog_max = max(numeric_vals) if numeric_vals else None
-        no_ack, hesitation, accept_suffix = dialog_deal_structure(
-            list(self.batch.msgs[d]), texts)
+        no_ack = dialog_deal_structure(list(self.batch.msgs[d]), texts)
         st = _DialogState(msgs=list(self.batch.msgs[d]), texts=texts,
                           cands=cands, prior=prior, cand_vals=cand_vals,
                           cand_meta=cand_meta, dialog_max=dialog_max,
-                          no_buyer_ack=no_ack, hesitation=hesitation,
-                          accept_suffix=accept_suffix)
+                          no_buyer_ack=no_ack)
         self._states[d] = st
         return st
 
@@ -941,7 +902,6 @@ def _build_numeric_shape(ctx: _BuildContext) -> dict:
         out["log_gap_prior"].append(_prior_gap(v, prior))
         out["in_prior_range"].append(int(
             v is not None and prior and prior > 0 and 0.1 * prior <= v <= 10 * prior))
-        out["is_phone"].append(int(meta["is_phone"]))
         out["is_word_only"].append(int(meta["is_word"]))
         out["has_mult"].append(int(meta["has_mult"]))
         out["roundness"].append(roundness(v))
@@ -982,27 +942,22 @@ def _build_seller_reaction(ctx: _BuildContext) -> dict:
                 echo = 1
                 break
         # seller reaction in the next turn(s) after this buyer message
-        reject = accept = counter = 0
+        reject = accept = 0
         seen = 0
-        buyer_vals = _buyer_digit_values(texts[mi])
         for j in range(mi + 1, min(n_msgs, mi + 1 + NEXT_TURN_MSGS)):
             if msgs[j].get("side") is not True:
                 continue
             stext = (texts[j] or "").lower()
-            if any(w in stext for w in REJECT_WORDS):
+            if _has_reject(stext):
                 reject = 1
-            if any(w in stext for w in ACCEPT_WORDS):
+            if _has_accept(stext):
                 accept = 1
-            for sv in _seller_numeric_values(texts[j]):
-                if not any(_value_matches(sv, bv) for bv in buyer_vals):
-                    counter = 1
             seen += 1
             if seen >= NEXT_TURN_MSGS:
                 break
         out["seller_echo"].append(echo)
         out["seller_reject"].append(reject)
         out["seller_accept"].append(accept)
-        out["seller_counter"].append(counter)
     return out
 
 
@@ -1051,17 +1006,6 @@ def _build_dialog_deal_state(ctx: _BuildContext) -> dict:
     out = {"no_buyer_ack": []}
     for d in range(ctx.batch.n_dialogs):
         out["no_buyer_ack"].append(ctx.state(d).no_buyer_ack)
-    return out
-
-
-def _build_deal_candidate_flags(ctx: _BuildContext) -> dict:
-    out = {name: [] for name in _BLOCK_DEAL_CANDIDATE.produces}
-    for _d, st, _idx, meta in _each_candidate(ctx):
-        mi = meta["mi"]
-        accept = st.accept_suffix[mi] if mi < len(st.accept_suffix) else 0
-        out["ends_in_hesitation"].append(int(st.hesitation and not accept))
-        out["third_party_quote"].append(
-            int(any(w in meta["text"].lower() for w in RETOLD_WORDS)))
     return out
 
 
@@ -1115,35 +1059,31 @@ def _validate_tfidf_state(state, name):
 
 _BLOCK_NUMERIC_SHAPE = BlockSpec(
     id="numeric_shape", version=1, stage=1, provenance="label_free",
-    scope="candidate", produces=tuple(FEATURES[:8]),
+    scope="candidate", produces=tuple(FEATURES[:7]),
     requires_resources=("priors",), builder=_build_numeric_shape)
 _BLOCK_LEXICAL_FRAMES = BlockSpec(
     id="lexical_frames", version=1, stage=1, provenance="label_free",
-    scope="candidate", produces=tuple(FEATURES[8:14]),
+    scope="candidate", produces=tuple(FEATURES[7:12]),
     builder=_build_lexical_frames)
 _BLOCK_SELLER_REACTION = BlockSpec(
     id="seller_reaction", version=1, stage=1, provenance="label_free",
-    scope="candidate", produces=tuple(FEATURES[14:18]),
+    scope="candidate", produces=tuple(FEATURES[12:15]),
     builder=_build_seller_reaction)
 _BLOCK_DIALOG_RANK = BlockSpec(
     id="dialog_rank", version=1, stage=1, provenance="label_free",
-    scope="candidate", produces=tuple(FEATURES[18:22]),
+    scope="candidate", produces=tuple(FEATURES[15:19]),
     builder=_build_dialog_rank)
 _BLOCK_DEAL_SPAN = BlockSpec(
     id="deal_span", version=1, stage=1, provenance="label_free",
-    scope="candidate", produces=tuple(FEATURES[22:26]),
+    scope="candidate", produces=tuple(FEATURES[19:23]),
     builder=_build_deal_span)
 _BLOCK_DIALOG_DEAL_STATE = BlockSpec(
     id="dialog_deal_state", version=1, stage=2, provenance="label_free",
-    scope="dialog", produces=(FEATURES[26],),
+    scope="dialog", produces=(FEATURES[23],),
     builder=_build_dialog_deal_state)
-_BLOCK_DEAL_CANDIDATE = BlockSpec(
-    id="deal_candidate_flags", version=1, stage=2, provenance="label_free",
-    scope="candidate", produces=tuple(FEATURES[27:29]),
-    builder=_build_deal_candidate_flags)
 _BLOCK_CROSS_CANDIDATE = BlockSpec(
     id="cross_candidate_flags", version=1, stage=2, provenance="label_free",
-    scope="candidate", produces=tuple(FEATURES[29:31]),
+    scope="candidate", produces=tuple(FEATURES[24:26]),
     builder=_build_cross_candidate_flags)
 _BLOCK_CONTEXT_SCORE = BlockSpec(
     id="context_score", version=1, stage=3, provenance="fitted_oof",
@@ -1168,7 +1108,6 @@ DEFAULT_BLOCKS = (
     _BLOCK_DIALOG_RANK,
     _BLOCK_DEAL_SPAN,
     _BLOCK_DIALOG_DEAL_STATE,
-    _BLOCK_DEAL_CANDIDATE,
     _BLOCK_CROSS_CANDIDATE,
     _BLOCK_CONTEXT_SCORE,
     _BLOCK_DIALOG_PRIOR,
@@ -1440,22 +1379,20 @@ def selfcheck() -> None:
         ("50т.р", 50_000.0, ""),
     ]
     for span, expected, after in checks:
-        v, _phone, _, _ = normalize_value(span, after)
+        v, _, _ = normalize_value(span, after)
         ok = v is not None and abs(v - expected) < 1e-6
         print(f"  normalize_value({span!r}, {after!r}) -> {v}  {'OK' if ok else 'FAIL'}")
         assert ok, f"numeric spot check failed for {span!r}"
-    v, phone, _, _ = normalize_value("89261234567")
-    print(f"  normalize_value('89261234567') -> phone={phone}  "
-          f"{'OK' if phone else 'FAIL'}")
-    assert phone and v is None, "phone guard must flag 7+ digit 8/7/+ runs"
-    v, _, word, _ = normalize_value("полтинник")
+    v, _, _ = normalize_value("7500000")
+    print(f"  normalize_value('7500000') -> {v}  {'OK' if v == 7500000.0 else 'FAIL'}")
+    assert v == 7500000.0, "long numeric prices must stay numeric"
+    v, word, _ = normalize_value("полтинник")
     assert v is None and word, "word-only spans must yield no numeric value"
 
     # lexical frames on misses.csv excerpts
     misses = pd.read_csv("misses.csv")
     frame_cases = [
         ("можете сделать скидку? отдам за 500", "excl_discount"),
-        ("телефон за 7000₽ с доставкой", "excl_delivery"),
         ("1000 шт. не price", "quantity_trap"),
         ("готов отдать за 3000", "offer_frame"),
     ]
@@ -1468,10 +1405,10 @@ def selfcheck() -> None:
         assert got[flag], f"frame {flag} did not fire on {text!r}"
     miss_frame_cases = [
         ("скидк", "excl_discount"),
-        ("доставк|сдэк|пересыл", "excl_delivery"),
         ("шт", "quantity_trap"),
         (r"\?", "interrogative"),
     ]
+    assert "excl_delivery" not in frame_features("доставка за 500", 3, 6)
     for pat, flag in miss_frame_cases:
         hits = misses[misses.excerpt.str.contains(pat, na=False, regex=True)]
         checked = 0
@@ -1501,9 +1438,14 @@ def selfcheck() -> None:
 
     # registry order and current baseline widths
     assert expected_features(True) == FEATURES + STAGE2_FEATURES + [SCORE_COLUMN]
-    assert len(expected_features(True)) == 34
+    assert len(expected_features(True)) == 29
     assert expected_features(False) == FEATURES + STAGE2_FEATURES
-    assert len(expected_features(False)) == 33
+    assert len(expected_features(False)) == 28
+    assert len(DEFAULT_BLOCKS) == 10
+    assert "deal_candidate_flags" not in {b.id for b in DEFAULT_BLOCKS}
+    for removed in ("is_phone", "excl_delivery", "seller_counter",
+                    "ends_in_hesitation", "third_party_quote"):
+        assert removed not in FEATURES
     print(f"  registry columns: {len(expected_features(True))} default, "
           f"{len(expected_features(False))} classic  OK")
 
@@ -1550,8 +1492,8 @@ def selfcheck() -> None:
     h = hashlib.sha256(X_sub.round(10).to_csv(index=False).encode()).hexdigest()
     print(f"  label-free matrix on first 20 dialogs: {len(X_sub)} rows x "
           f"{len(X_sub.columns)} cols hash={h[:12]}  "
-          f"{'OK' if h == '4fabf112ee4f6af331ad6b816625398d0f634ddbba479e48eb9c59a38de8a592' else 'FAIL'}")
-    assert h == "4fabf112ee4f6af331ad6b816625398d0f634ddbba479e48eb9c59a38de8a592", \
+          f"{'OK' if h == 'a9d5cd8cc40d0390a994aa11077d51d67ba25d8ae3bcfeac9e0fcc7d35a03a80' else 'FAIL'}")
+    assert h == "a9d5cd8cc40d0390a994aa11077d51d67ba25d8ae3bcfeac9e0fcc7d35a03a80", \
         f"label-free matrix drifted: {h}"
     views = build_views(sub_batch)
     ctx_hash = hashlib.sha256("\n".join(views["candidate_context"]).encode()).hexdigest()
@@ -1593,8 +1535,13 @@ def selfcheck() -> None:
     assert not hasattr(b_with, "target"), "DialogBatch must not carry a target"
     pd.testing.assert_frame_equal(X_with.reset_index(drop=True),
                                   X_without.reset_index(drop=True))
+    phone_dlg = [{"side": False, "text": "Звоните <PHONE-#0>"}]
+    phone_X, _ = build_label_free_features(prepare_dialogs(pd.DataFrame([
+        {"chat_id": "phone-placeholder", "vertical": "Goods",
+         "msgs": phone_dlg}]), vocab), resources)
+    assert "is_phone" not in phone_X.columns
     print(f"  DialogBatch is label-free and carries no target on "
-          f"{len(X_with)} candidate(s)  OK")
+          f"{len(X_with)} candidate(s); placeholder dialog has no phone feature  OK")
 
     # deal-closure extractors and dialog fixtures
     deal_cases = [
@@ -1648,9 +1595,9 @@ def selfcheck() -> None:
         {"side": False, "text": "Хорошо, беру за 5000"},
     ]
     for name, dlg, expect in (
-            ("quoted", dlg_quoted, {"no_buyer_ack": 1, "ends_in_hesitation": 1}),
-            ("retold", dlg_retold, {"no_buyer_ack": 1, "ends_in_hesitation": 1}),
-            ("third", dlg_third, {"no_buyer_ack": 1, "third_party_quote": 1})):
+            ("quoted", dlg_quoted, {"no_buyer_ack": 1}),
+            ("retold", dlg_retold, {"no_buyer_ack": 1}),
+            ("third", dlg_third, {"no_buyer_ack": 1})):
         df = pd.DataFrame([{"chat_id": name, "vertical": "Services", "msgs": dlg}])
         X, _ = build_label_free_features(prepare_dialogs(df, vocab), resources)
         assert len(X), f"deal fixture {name} produced no candidates"
@@ -1677,6 +1624,25 @@ def selfcheck() -> None:
     assert int(echo_X["seller_echo"].max()) == 1
     print(f"  seller echo on synthetic dialog -> {int(echo_X['seller_echo'].sum())}/"
           f"{len(echo_X)} candidates  OK")
+
+    # seller reactions use word-aware matching, not embedded substrings
+    def seller_flags(seller_text):
+        dlg = [
+            {"side": False, "text": "Цена 500?"},
+            {"side": True, "text": seller_text},
+        ]
+        X, _ = build_label_free_features(prepare_dialogs(pd.DataFrame([
+            {"chat_id": "seller-words", "vertical": "Goods", "msgs": dlg}]), vocab),
+            resources)
+        return int(X["seller_accept"].max()), int(X["seller_reject"].max())
+
+    assert seller_flags("Пока нет") == (0, 1)
+    assert seller_flags("Быстрый интернет") == (0, 0)
+    assert seller_flags("Ок") == (1, 0)
+    assert seller_flags("Согласен") == (1, 0)
+    assert seller_flags("Дорого") == (0, 1)
+    assert seller_flags("Не отдам") == (0, 1)
+    print("  seller reaction word boundaries and inflected stems  OK")
 
     # provider OOF/full-fit and state round-trip on a small fixture
     small = train.head(120)
@@ -1756,7 +1722,7 @@ def selfcheck() -> None:
     cols_c = active_columns(active_c)
     assert "listwise_fixture" in cols_c and "encoder_listwise_fixture" not in cols_c
     assert "encoder_score" not in cols_c and SCORE_COLUMN not in cols_c
-    assert len(cols_c) == 34  # 31 base + 2 fitted + 1 derived listwise
+    assert len(cols_c) == 29  # 26 base + 2 fitted + 1 derived listwise
     print("  derived listwise fixture runs after Stage 3 and classic skips "
           "encoder-dependent blocks  OK")
 

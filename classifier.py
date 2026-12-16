@@ -12,6 +12,13 @@ Metric contract: the official Stepik metric is F1 = 2*C/(P+T) per vertical
 (P = dialogs answered with a price, T = dialogs whose gold target is a price,
 C = exact string matches), and its equal-weight macro over the four verticals
 is the headline. The per-label F1 average is a diagnostic only.
+
+Runtime dependency policy: CPU-only, pinned Python libraries only. Pandas,
+numpy, scikit-learn, joblib, and pymorphy3 (through candidate_recall.py and
+features.py) are the required stack; the default model family is scikit-learn
+HistGradientBoostingClassifier (`sklearn_histgb`). Optional LightGBM, XGBoost,
+and CatBoost are permitted on CPU but are not imported by the default or
+classic paths. Torch and transformers are never imported on classifier paths.
 """
 
 import importlib.metadata
@@ -116,17 +123,21 @@ def _candidate_labels(batch, targets: list) -> np.ndarray:
 # Encoder score-table integration: the default scoring path joins the
 # fine-tuned encoder's per-candidate scores from a plain CSV written by
 # `bert_span_scorer.py`. This module keeps importing nothing from torch or
-# transformers; `--classic` is the explicit 33-column fallback.
+# transformers; `--classic` is the explicit 28-column fallback.
 BERT_SCORES_FLAG = "--bert-scores"
 BERT_VAL_SCORES_FLAG = "--bert-val-scores"
 BERT_MODEL_FLAG = "--bert-model"
 SAVE_ARTIFACTS_FLAG = "--save-artifacts"
 CLASSIC_FLAG = "--classic"
+ROLE_MARKERS_FLAG = "--role-markers"
 MLFLOW_FLAG = "--mlflow"
 TRAIN_ONLY_FLAG = "--train-only"
 SKIP_SELFCHECK_FLAG = "--skip-selfcheck"
+SELFCHECK_FLAG = "--selfcheck"
 DEFAULT_BERT_SCORES = os.path.join("scores", "tiny2_oof_train.csv")
 BUNDLE_SCHEMA = "price-prediction-bundle-v2"
+DEFAULT_MODEL_FAMILY = "sklearn_histgb"
+CLASSIFIER_FORBIDDEN_IMPORTS = ("torch", "transformers")
 BUNDLE_MANIFEST = "manifest.json"
 BUNDLE_CLASSIFIER = "classifier.joblib"
 BUNDLE_ENCODER = "encoder.pt"
@@ -187,7 +198,8 @@ def join_scores(batch, table: pd.DataFrame, column: str = SCORE_COLUMN) -> np.nd
 
 _VALUE_FLAGS = (BERT_SCORES_FLAG, BERT_VAL_SCORES_FLAG, BERT_MODEL_FLAG,
                 SAVE_ARTIFACTS_FLAG)
-_BOOL_FLAGS = (CLASSIC_FLAG, MLFLOW_FLAG, TRAIN_ONLY_FLAG, SKIP_SELFCHECK_FLAG)
+_BOOL_FLAGS = (CLASSIC_FLAG, ROLE_MARKERS_FLAG, MLFLOW_FLAG, TRAIN_ONLY_FLAG,
+               SKIP_SELFCHECK_FLAG, SELFCHECK_FLAG)
 _REMOVED_FLAGS = {"--scores": BERT_SCORES_FLAG,
                   "--val-scores": BERT_VAL_SCORES_FLAG,
                   "--encoder-model": BERT_MODEL_FLAG}
@@ -226,7 +238,7 @@ def _missing_score_table_message(path, split, encoder_name=None):
         cmd_name = "tiny2" if path == DEFAULT_BERT_SCORES else "<encoder>"
         return (f"encoder score table not found at {path}. Generate it with: "
                 f"python bert_span_scorer.py --oof {cmd_name} --out {path}, "
-                f"or pass --classic for the 33-column fallback.")
+                f"or pass --classic for the 28-column fallback.")
     return (f"encoder validation score table not found at {path}. Generate it with: "
             f"python bert_span_scorer.py --val {encoder_name or '<encoder>'} "
             f"--out {path}.")
@@ -257,12 +269,17 @@ def resolve_scoring_config(opts, train_only):
         conflicts = list(bert_flags)
         if save_dir is not None:
             conflicts.append(SAVE_ARTIFACTS_FLAG)
+        if opts.get(ROLE_MARKERS_FLAG):
+            conflicts.append(ROLE_MARKERS_FLAG)
         if conflicts:
             raise SystemExit(f"{CLASSIC_FLAG} conflicts with {', '.join(conflicts)}")
         return {"classic": True, "scores_path": None, "val_scores_path": None,
-                "encoder_name": None, "encoder_model_path": None, "save_dir": None}
+                "encoder_name": None, "encoder_model_path": None, "save_dir": None,
+                "role_markers": False}
     if save_dir is not None and not train_only:
         raise SystemExit(f"{SAVE_ARTIFACTS_FLAG} is supported only with --train-only")
+    if opts.get(ROLE_MARKERS_FLAG) and save_dir is None:
+        raise SystemExit(f"{ROLE_MARKERS_FLAG} requires {SAVE_ARTIFACTS_FLAG}")
     if opts.get(BERT_MODEL_FLAG) is not None and save_dir is None:
         raise SystemExit(f"{BERT_MODEL_FLAG} requires {SAVE_ARTIFACTS_FLAG}")
     if opts.get(BERT_VAL_SCORES_FLAG) is not None and train_only:
@@ -291,7 +308,8 @@ def resolve_scoring_config(opts, train_only):
 
     return {"classic": False, "scores_path": scores_path,
             "val_scores_path": val_scores_path, "encoder_name": encoder_name,
-            "encoder_model_path": encoder_model_path, "save_dir": save_dir}
+            "encoder_model_path": encoder_model_path, "save_dir": save_dir,
+            "role_markers": bool(opts.get(ROLE_MARKERS_FLAG))}
 
 
 def _pkg_version(name: str):
@@ -302,10 +320,24 @@ def _pkg_version(name: str):
         return None
 
 
+def assert_classifier_runtime_boundary() -> None:
+    """Enforce the CPU-only, torch-free boundary for classifier paths.
+
+    Optional boosting libraries are permitted and are not rejected here.
+    Classifier paths must never import torch or transformers.
+    """
+    imported = [name for name in CLASSIFIER_FORBIDDEN_IMPORTS
+                if name in sys.modules]
+    assert not imported, (
+        f"classifier paths must stay torch-free and CPU-only; "
+        f"imported {sorted(imported)}")
+
+
 def save_artifact_bundle(out_dir: str, *, model, feature_state: dict,
                          style_pref: dict, feature_names: list,
                          active_blocks: list, threshold: float,
-                         encoder_name: str, encoder_model_path: str) -> dict:
+                         encoder_name: str, encoder_model_path: str,
+                         role_markers: bool = False) -> dict:
     """Write a self-contained v2 prediction bundle atomically.
 
     All inputs are validated before the target directory is touched, so a
@@ -316,6 +348,8 @@ def save_artifact_bundle(out_dir: str, *, model, feature_state: dict,
     if encoder_name not in KNOWN_ENCODERS:
         raise ValueError(
             f"unknown encoder {encoder_name!r}; expected one of {list(KNOWN_ENCODERS)}")
+    if not isinstance(role_markers, bool):
+        raise ValueError(f"role_markers must be a boolean, got {role_markers!r}")
     if not os.path.isfile(encoder_model_path):
         raise FileNotFoundError(
             f"encoder checkpoint not found at {encoder_model_path}")
@@ -349,11 +383,13 @@ def save_artifact_bundle(out_dir: str, *, model, feature_state: dict,
     }
     manifest = {
         "schema_version": BUNDLE_SCHEMA,
+        "model_family": DEFAULT_MODEL_FAMILY,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "feature_names": list(feature_names),
         "blocks": block_manifest(active_blocks),
         "threshold": threshold,
-        "encoder": {"name": encoder_name, "model_file": BUNDLE_ENCODER},
+        "encoder": {"name": encoder_name, "model_file": BUNDLE_ENCODER,
+                    **(({"role_markers": True}) if role_markers else {})},
         "vocabulary": list(vocab),
         "library_versions": {
             "python": platform.python_version(),
@@ -361,6 +397,7 @@ def save_artifact_bundle(out_dir: str, *, model, feature_state: dict,
             "pandas": pd.__version__,
             "scikit-learn": _pkg_version("scikit-learn"),
             "joblib": joblib.__version__,
+            "pymorphy3": _pkg_version("pymorphy3"),
             "torch": _pkg_version("torch"),
             "transformers": _pkg_version("transformers"),
         },
@@ -390,8 +427,8 @@ def save_artifact_bundle(out_dir: str, *, model, feature_state: dict,
 # Optional integration (classifier-deal-closure follow-up): `--mlflow` on the
 # command line records one run per `python classifier.py` execution in the
 # machine's tracking store. mlflow is imported lazily and only when the flag
-# is passed, so classifier.py keeps its sklearn-only runtime and the
-# no-lightgbm/xgboost/catboost assertion still passes on machines without it.
+# is passed, so classifier.py keeps its CPU-only, torch-free runtime while
+# optional boosting libraries remain permitted.
 MLFLOW_EXPERIMENT = "avito-price-classifier"
 
 
@@ -710,6 +747,7 @@ def threshold_search(dialog_scores: dict, gold: dict, verticals: dict) -> tuple:
 def selfcheck(include_val_recall: bool = True) -> None:
     """Feature, metric, reconciliation, CLI, and bundle contract checks."""
     print("== selfcheck ==")
+    assert_classifier_runtime_boundary()
     feat.selfcheck()
     train = cr.load_split("train")
     vocab = cr.mine_word_vocab(train)
@@ -867,6 +905,12 @@ def selfcheck(include_val_recall: bool = True) -> None:
                 _expect_cli_error(["--classic", flag, value], True, flag)
             _expect_cli_error(["--classic", "--save-artifacts", "out"], True,
                               "--classic", "--save-artifacts")
+            _expect_cli_error(["--classic", "--role-markers"], True,
+                              "--classic", "--role-markers")
+            _expect_cli_error(["--role-markers"], True,
+                              "--role-markers", "--save-artifacts")
+            _expect_cli_error(["--role-markers", "--train-only"], False,
+                              "--role-markers", "--save-artifacts")
             _expect_cli_error(["--bert-model", "m.pt", "--train-only"], True,
                               "--bert-model", "--save-artifacts")
             _expect_cli_error(["--bert-val-scores", "v.csv", "--train-only"], True,
@@ -901,6 +945,13 @@ def selfcheck(include_val_recall: bool = True) -> None:
                 parse_cli(["--train-only", "--save-artifacts", out_dir,
                            "--bert-model", ckpt]), train_only=True)
             assert cfg_save["encoder_model_path"] == ckpt
+            assert cfg_save["role_markers"] is False
+            cfg_save_role = resolve_scoring_config(
+                parse_cli(["--train-only", "--save-artifacts", out_dir,
+                           "--bert-model", ckpt, "--role-markers"]),
+                train_only=True)
+            assert cfg_save_role["encoder_model_path"] == ckpt
+            assert cfg_save_role["role_markers"] is True
             assert not os.path.exists(out_dir), "resolution must not write artifacts"
             missing_ckpt = os.path.join(tmp, "missing.pt")
             _expect_cli_error(["--train-only", "--save-artifacts", out_dir,
@@ -946,20 +997,42 @@ def selfcheck(include_val_recall: bool = True) -> None:
             style_pref={}, feature_names=names, active_blocks=active,
             threshold=0.3, encoder_name="tiny2", encoder_model_path=ckpt)
         assert manifest["schema_version"] == BUNDLE_SCHEMA == "price-prediction-bundle-v2"
+        assert manifest["model_family"] == DEFAULT_MODEL_FAMILY == "sklearn_histgb"
+        pymorphy_version = _pkg_version("pymorphy3")
+        assert pymorphy_version, "pymorphy3 must be installed and recorded"
+        assert manifest["library_versions"]["pymorphy3"] == pymorphy_version
+        default_model = fit_final_gbm(
+            pd.DataFrame({"x": [0.0, 1.0]}), np.array([0, 1]))
+        assert isinstance(default_model, HistGradientBoostingClassifier)
         assert manifest["blocks"] == block_manifest(active)
+        assert "role_markers" not in manifest["encoder"]
         loaded = joblib.load(os.path.join(bundle_dir, BUNDLE_CLASSIFIER))
         assert set(loaded) == {"gbm", "feature_names", "threshold",
                                "feature_state", "style_pref"}
         assert loaded["feature_state"]["providers"] == feature_state["providers"]
-        print("  v2 bundle save and provider state round-trip  OK")
+        role_bundle_dir = os.path.join(td, "bundle-role")
+        role_manifest = save_artifact_bundle(
+            role_bundle_dir,
+            model=types.SimpleNamespace(n_features_in_=len(names)),
+            feature_state=feature_state,
+            style_pref={}, feature_names=names, active_blocks=active,
+            threshold=0.3, encoder_name="tiny2", encoder_model_path=ckpt,
+            role_markers=True)
+        assert role_manifest["encoder"]["role_markers"] is True
+        role_loaded = joblib.load(os.path.join(role_bundle_dir, BUNDLE_CLASSIFIER))
+        assert set(role_loaded) == set(loaded)
+        print("  v2 bundle save and provider state round-trip "
+              "(role_markers default off / explicit on)  OK")
 
     print("selfcheck OK")
 
 def main(train_only: bool = False) -> None:
-    for bad in ("lightgbm", "xgboost", "catboost"):
-        assert bad not in sys.modules, f"{bad} must not be imported (task 4.1)"
+    assert_classifier_runtime_boundary()
 
     opts = parse_cli(sys.argv[1:])
+    if opts[SELFCHECK_FLAG]:
+        selfcheck(include_val_recall=True)
+        return
     train_only = train_only or bool(opts[TRAIN_ONLY_FLAG])
     cfg = resolve_scoring_config(opts, train_only)
     save_dir = cfg["save_dir"]
@@ -1071,10 +1144,13 @@ def main(train_only: bool = False) -> None:
                 style_pref=style_pref, feature_names=list(X_train.columns),
                 active_blocks=active_blocks, threshold=thr,
                 encoder_name=encoder_name,
-                encoder_model_path=encoder_model_path)
+                encoder_model_path=encoder_model_path,
+                role_markers=cfg["role_markers"])
             print(f"[artifacts] wrote bundle to {save_dir} "
                   f"(features={len(manifest['feature_names'])}, "
-                  f"encoder={manifest['encoder']['name']}, thr={thr:.6f})")
+                  f"encoder={manifest['encoder']['name']}, "
+                  f"role_markers={manifest['encoder'].get('role_markers', False)}, "
+                  f"thr={thr:.6f})")
         print("[train-only] val evaluation skipped (protocol: once, final run)")
         _log_mlflow_run(
             params=_run_params("train-only", X_train.shape[1], encoder_name,

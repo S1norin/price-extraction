@@ -99,6 +99,11 @@ def validate_manifest_fields(manifest: dict, manifest_path: str = "manifest.json
     model_file = encoder.get("model_file", clf.BUNDLE_ENCODER)
     if not isinstance(model_file, str) or not model_file:
         raise ValueError(f"{manifest_path}: encoder.model_file missing or invalid")
+    role_markers = encoder.get("role_markers", False)
+    if not isinstance(role_markers, bool):
+        raise ValueError(
+            f"{manifest_path}: encoder.role_markers must be a boolean, "
+            f"got {role_markers!r}")
     vocab = manifest.get("vocabulary")
     if not isinstance(vocab, list) or not vocab or not all(isinstance(v, str) and v for v in vocab):
         raise ValueError(f"{manifest_path}: vocabulary missing, empty, or not a string list")
@@ -107,7 +112,8 @@ def validate_manifest_fields(manifest: dict, manifest_path: str = "manifest.json
         "blocks": manifest["blocks"],
         "feature_names": list(names),
         "threshold": float(threshold),
-        "encoder": {"name": encoder_name, "model_file": model_file},
+        "encoder": {"name": encoder_name, "model_file": model_file,
+                     "role_markers": role_markers},
         "vocabulary": list(vocab),
         "library_versions": manifest.get("library_versions", {}),
     }
@@ -257,11 +263,13 @@ def predict_dialogs(df: pd.DataFrame, manifest: dict, bundle: dict,
     batch = feat.prepare_dialogs(df, vocabulary)
 
     encoder_name = manifest["encoder"]["name"]
+    role_markers = bool(manifest["encoder"].get("role_markers", False))
     resolved = bss.resolve_device(device)
     model = bss.load_model(encoder_name, encoder_path, resolved)
     score_rows = bss.score_dialogs(
         df, wp, tp, encoder_name, model_path=None, device=resolved,
-        fold=-1, log=log, split_label="input", model=model)
+        fold=-1, log=log, split_label="input", model=model,
+        role_markers=role_markers)
     external_scores = {
         feat.SCORE_COLUMN: feat.align_external_scores(
             batch, score_rows, feat.SCORE_COLUMN)
@@ -287,6 +295,7 @@ def predict_dialogs(df: pd.DataFrame, manifest: dict, bundle: dict,
         "encoder": encoder_name,
         "device": resolved,
         "model_path": encoder_path,
+        "role_markers": role_markers,
         "elapsed_s": time.perf_counter() - t0,
     }
     return answers, info
@@ -324,8 +333,8 @@ def run_batch(input_path: str, output_path: str, artifacts_dir: str,
                 features=len(manifest["feature_names"]))
     log(f"[predict] rows={n} dialogs={info['dialogs']} candidates={info['candidates']} "
         f"encoder={info['encoder']} checkpoint={os.path.basename(encoder_path)} "
-        f"features={info['features']} device={info['device']} "
-        f"elapsed={info['elapsed_s']:.1f}s")
+        f"role_markers={info['role_markers']} features={info['features']} "
+        f"device={info['device']} elapsed={info['elapsed_s']:.1f}s")
     return answers, info
 
 
@@ -348,6 +357,25 @@ def selfcheck() -> None:
     }
     normalized = validate_manifest_fields(good_manifest, "test-manifest.json")
     assert normalized["threshold"] == 0.3
+    assert normalized["encoder"]["role_markers"] is False
+    for role_value in (True, False):
+        cfg = {**good_manifest, "encoder": {
+            **good_manifest["encoder"], "role_markers": role_value}}
+        got = validate_manifest_fields(cfg, "test-manifest.json")
+        assert got["encoder"]["role_markers"] is role_value
+    for bad_role in (1, 0, "true", "false", None, [], {}):
+        cfg = {**good_manifest, "encoder": {
+            **good_manifest["encoder"], "role_markers": bad_role}}
+        try:
+            validate_manifest_fields(cfg, "test-manifest.json")
+        except ValueError as exc:
+            assert "role_markers" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"invalid role_markers {bad_role!r} was accepted")
+    old_artifacts = os.path.join("artifacts", "tiny2-29")
+    old_manifest, _, _ = load_bundle(old_artifacts)
+    assert old_manifest["encoder"]["name"] == "tiny2"
+    assert old_manifest["encoder"]["role_markers"] is False
     bad_blocks = [dict(b) for b in expected_blocks]
     bad_blocks[0]["version"] = 99
     for bad, field in (
@@ -416,7 +444,7 @@ def selfcheck() -> None:
             assert "manifest.json" in str(exc), f"missing member error should name file: {exc}"
         else:
             raise AssertionError("load_bundle accepted a directory with no bundle members")
-    print("  manifest schema/blocks/order/threshold/encoder/vocabulary guards  OK")
+    print("  manifest schema/blocks/order/threshold/encoder/vocabulary/role guards  OK")
 
     rows = [
         {
@@ -482,6 +510,48 @@ def selfcheck() -> None:
         assert answers["001"] == clf.NONE, answers
         assert answers["002"] in batch.candidate_spans, answers
         print("  candidate-less dialog answers NONE  OK")
+
+        import copy
+
+        class _StopFixture(Exception):
+            pass
+
+        captured = {}
+        saved_bss = (bss.resolve_device, bss.load_model, bss.score_dialogs)
+
+        def _capture_score(df, wp, tp, encoder, **kwargs):
+            role_markers = bool(kwargs.get("role_markers", False))
+            captured["role_markers"] = role_markers
+            captured["texts"] = [
+                bss.assemble_dialog(row.msgs, role_markers=role_markers)[0]
+                for row in df.itertuples()
+            ]
+            raise _StopFixture()
+
+        bss.resolve_device = lambda device: "cpu"
+        bss.load_model = lambda *args, **kwargs: object()
+        bss.score_dialogs = _capture_score
+        try:
+            old_manifest_here = old_manifest
+            for manifest_here, want_prefix in (
+                    (old_manifest_here, False),
+                    ({**copy.deepcopy(normalized), "encoder": {
+                        **normalized["encoder"], "role_markers": True}}, True)):
+                try:
+                    predict_dialogs(df_with, manifest_here, fake_bundle,
+                                    "fake.pt", device="cpu", log=lambda *a: None)
+                except _StopFixture:
+                    pass
+                else:
+                    raise AssertionError("fixture did not reach live scoring")
+                assert captured["role_markers"] is want_prefix, captured
+                for text in captured["texts"]:
+                    has_prefix = bss.ROLE_BUYER in text or bss.ROLE_SELLER in text
+                    assert has_prefix is want_prefix, (
+                        manifest_here["encoder"], text)
+        finally:
+            bss.resolve_device, bss.load_model, bss.score_dialogs = saved_bss
+        print("  old bundle stays unprefixed; role manifest prefixes live text  OK")
 
         out = os.path.join(td, "answer.csv")
         n = write_answers(out, ["007"], {"007": "12,5к"})
